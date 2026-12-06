@@ -1,12 +1,19 @@
 pub mod browse;
+pub mod categories;
 pub mod detail;
+pub mod feed;
 pub mod history;
 pub mod library;
+pub mod opds;
+pub mod sources;
 pub mod reader;
 pub mod search;
 pub mod settings;
+pub mod social;
 pub mod sharecard;
 pub mod stats;
+pub mod tour;
+pub mod shelves;
 pub mod widgets;
 
 use egui::{Ui, vec2};

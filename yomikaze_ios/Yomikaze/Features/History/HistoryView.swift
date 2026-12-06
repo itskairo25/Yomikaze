@@ -28,7 +28,7 @@ struct HistoryView: View {
         .navigationTitle(tr("History"))
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                NavigationLink {
+                ZoomLink {
                     StatsView()
                 } label: {
                     Label(tr("Statistics"), systemImage: "chart.bar.fill")
@@ -43,6 +43,7 @@ struct HistoryView: View {
                     }
                 }
             }
+            ProfileToolbarItem()
         }
         .confirmationDialog(tr("Clear all reading history?"), isPresented: $confirmClear, titleVisibility: .visible) {
             Button(tr("Clear history"), role: .destructive) {

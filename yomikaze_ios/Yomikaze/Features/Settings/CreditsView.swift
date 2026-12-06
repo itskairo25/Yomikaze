@@ -14,6 +14,8 @@ struct CreditsView: View {
         CreditGroup(role: "Early Access Tester", icon: "testtube.2", people: ["illusive"]),
     ]
 
+    static let pictures = ["Kairo": "Kairo", "illusive": "Illusive"]
+
     var body: some View {
         ScrollView {
             VStack(spacing: 28) {
@@ -38,9 +40,9 @@ struct CreditsView: View {
 
                         ForEach(group.people, id: \.self) { person in
                             HStack(spacing: 12) {
-                                // the lead developer has a picture, everyone else gets their initial
-                                if person == "Kairo" {
-                                    Image("Kairo")
+                                // people with a picture show it, everyone else gets their initial
+                                if let picture = Self.pictures[person] {
+                                    Image(picture)
                                         .resizable()
                                         .scaledToFill()
                                         .frame(width: 40, height: 40)

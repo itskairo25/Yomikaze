@@ -14,6 +14,8 @@ struct BackupFile: Codable {
     var manga: [BackupManga]
     var progress: [BackupProgress]
     var categories: [String]
+    // category name -> "icon|color" from the category icon pack
+    var categoryIcons: [String: String]
     var recentSearches: [String]
     var settings: BackupSettings?
 
@@ -23,6 +25,7 @@ struct BackupFile: Codable {
         manga: [BackupManga],
         progress: [BackupProgress],
         categories: [String],
+        categoryIcons: [String: String],
         recentSearches: [String],
         settings: BackupSettings?
     ) {
@@ -34,6 +37,7 @@ struct BackupFile: Codable {
         self.manga = manga
         self.progress = progress
         self.categories = categories
+        self.categoryIcons = categoryIcons
         self.recentSearches = recentSearches
         self.settings = settings
     }
@@ -49,6 +53,7 @@ struct BackupFile: Codable {
         manga = try c.decodeIfPresent([BackupManga].self, forKey: .manga) ?? []
         progress = try c.decodeIfPresent([BackupProgress].self, forKey: .progress) ?? []
         categories = try c.decodeIfPresent([String].self, forKey: .categories) ?? []
+        categoryIcons = try c.decodeIfPresent([String: String].self, forKey: .categoryIcons) ?? [:]
         recentSearches = try c.decodeIfPresent([String].self, forKey: .recentSearches) ?? []
         settings = try c.decodeIfPresent(BackupSettings.self, forKey: .settings)
     }

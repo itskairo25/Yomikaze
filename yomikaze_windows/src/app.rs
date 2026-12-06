@@ -12,7 +12,7 @@ use crate::images::{Images, Kind, State};
 use crate::model::{Chapter, MangaSummary, SavedManga};
 use crate::store::{self, Store};
 use crate::theme::{self, Palette};
-use crate::ui::{browse, detail, history, library, reader, search, settings, stats, widgets};
+use crate::ui::{browse, detail, feed as feed_screen, history, library, reader, search, settings, stats, widgets};
 use crate::anilist::{self, AniList};
 use crate::{hello, net};
 use crate::i18n::{t, tf};
@@ -25,7 +25,7 @@ const SIDEBAR_WIDE_FROM: f32 = 1080.0;
 
 // the version the app shows. the suffix marks a fix release of the same version, the update
 // check keeps comparing the plain cargo version. drop it at the next version.
-pub const VERSION_LABEL: &str = concat!(env!("CARGO_PKG_VERSION"), " hotfix");
+pub const VERSION_LABEL: &str = env!("CARGO_PKG_VERSION");
 
 // runs work on a background thread and wakes the ui when done
 pub fn spawn<T: Send + 'static>(ctx: &Context, work: impl FnOnce() -> T + Send + 'static) -> Promise<T> {
@@ -41,21 +41,38 @@ pub fn spawn<T: Send + 'static>(ctx: &Context, work: impl FnOnce() -> T + Send +
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tab {
     Library,
+    Updates,
     Browse,
     Search,
     History,
+    // what the people you follow on anilist read, only while anilist is connected
+    Friends,
     Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [Tab::Library, Tab::Browse, Tab::Search, Tab::History, Tab::Settings];
+    const ALL: [Tab; 7] = [Tab::Library, Tab::Updates, Tab::Browse, Tab::Search, Tab::History, Tab::Friends, Tab::Settings];
+
+    fn tour_key(self) -> &'static str {
+        match self {
+            Tab::Library => "tab-library",
+            Tab::Updates => "tab-updates",
+            Tab::Browse => "tab-browse",
+            Tab::Search => "tab-search",
+            Tab::History => "tab-history",
+            Tab::Friends => "tab-friends",
+            Tab::Settings => "tab-settings",
+        }
+    }
 
     fn title(self) -> &'static str {
         match self {
             Tab::Library => t("Library"),
+            Tab::Updates => t("Updates"),
             Tab::Browse => t("Browse"),
             Tab::Search => t("Search"),
             Tab::History => t("History"),
+            Tab::Friends => t("Friends"),
             Tab::Settings => t("Settings"),
         }
     }
@@ -63,9 +80,11 @@ impl Tab {
     fn glyph(self) -> &'static str {
         match self {
             Tab::Library => icon::BOOKS,
+            Tab::Updates => icon::BELL,
             Tab::Browse => icon::COMPASS,
             Tab::Search => icon::MAGNIFYING_GLASS,
             Tab::History => icon::CLOCK_COUNTER_CLOCKWISE,
+            Tab::Friends => icon::USERS_THREE,
             Tab::Settings => icon::GEAR_SIX,
         }
     }
@@ -74,6 +93,12 @@ impl Tab {
 #[derive(Clone, Debug)]
 pub enum Route {
     Detail(MangaSummary),
+    // a page of one of your own servers
+    Opds(crate::ui::opds::OpdsRoute),
+    // a source added from a source list
+    Ext(crate::ui::sources::ExtRoute),
+    // someone's anilist profile
+    User(i64),
     Stats,
     Credits,
     Changelog,
@@ -101,10 +126,14 @@ pub struct Router {
     pub library_section: LibrarySection,
     // used for the page fade
     pub pushed_at: Instant,
+    // where the new page comes from: the right when opened, the left when going back, below for a tab
+    pub motion: Vec2,
     pub theme_dirty: bool,
     pub toast: Option<(String, Instant, &'static str)>,
     // set by the YOMIKAZE_START test switch
     pub search_text: Option<String>,
+    // a settings category to show next time settings is drawn
+    pub settings_category: Option<&'static str>,
 }
 
 impl Router {
@@ -115,15 +144,25 @@ impl Router {
             reader: None,
             library_section: LibrarySection::Saved,
             pushed_at: Instant::now(),
+            motion: vec2(0.0, 16.0),
             theme_dirty: true,
             toast: None,
             search_text: None,
+            settings_category: None,
         }
     }
 
     pub fn push(&mut self, route: Route) {
         self.stacks.entry(self.tab).or_default().push(route);
         self.pushed_at = Instant::now();
+        self.motion = vec2(34.0, 0.0);
+    }
+
+    // settings, at the page where sources are added
+    pub fn open_sources(&mut self) {
+        self.select(Tab::Settings);
+        self.stacks.remove(&Tab::Settings);
+        self.settings_category = Some("sources");
     }
 
     pub fn open(&mut self, manga: &MangaSummary) {
@@ -135,6 +174,7 @@ impl Router {
             stack.pop();
         }
         self.pushed_at = Instant::now();
+        self.motion = vec2(-34.0, 0.0);
     }
 
     pub fn top(&self) -> Option<&Route> {
@@ -150,6 +190,7 @@ impl Router {
         }
         self.tab = tab;
         self.pushed_at = Instant::now();
+        self.motion = vec2(0.0, 16.0);
     }
 
     pub fn open_reader(&mut self, chapter: &Chapter, chapters: &[Chapter], manga_id: &str, manga_title: &str) {
@@ -204,6 +245,8 @@ pub struct Shared {
     pub downloads: DownloadManager,
     pub router: Router,
     pub hwnd: isize,
+    // the tour of the basics is open
+    pub show_tour: bool,
     pub anilist: AniList,
     pub gallery: crate::wallpapers::Gallery,
     // the anilist login, kept in memory while connected
@@ -212,17 +255,37 @@ pub struct Shared {
     pub anilist_waiting: bool,
     // run an anilist sync soon, true for a full one that also retries unmatched series
     pub anilist_sync_request: Option<bool>,
+    // new chapters of the library
+    pub feed: crate::feed::Feed,
+}
+
+impl Shared {
+    // looks for new chapters of every series in the library
+    pub fn check_for_new_chapters(&mut self, ctx: &Context) {
+        let series: Vec<(String, String)> = self.store.library().iter().map(|m| (m.manga_id.clone(), m.title.clone())).collect();
+        if series.is_empty() || !net::is_online() {
+            return;
+        }
+        self.store.settings.feed_checked_at = crate::model::now();
+        self.store.settings_changed();
+        self.feed.start(ctx, series);
+    }
 }
 
 // screens keep their state here so switching tabs keeps scroll positions and results
 #[derive(Default)]
 struct Screens {
     library: library::LibraryState,
+    feed: feed_screen::FeedState,
     browse: browse::BrowseState,
     search: search::SearchState,
     history: history::HistoryState,
     settings: settings::SettingsState,
     details: HashMap<String, detail::DetailState>,
+    opds: HashMap<String, crate::ui::opds::CatalogState>,
+    ext: HashMap<String, crate::ui::sources::CatalogState>,
+    friends: crate::ui::social::FriendsState,
+    users: HashMap<i64, crate::ui::social::UserState>,
 }
 
 pub struct YomikazeApp {
@@ -248,6 +311,8 @@ pub struct YomikazeApp {
     was_minimized: bool,
     was_online: bool,
     sidebar_width: f32,
+    // whether the christmas icon is on the window now
+    window_icon: Option<bool>,
 }
 
 impl YomikazeApp {
@@ -257,10 +322,18 @@ impl YomikazeApp {
         egui_extras_install(ctx);
         net::start_monitor(ctx.clone());
 
-        let store = Store::load();
+        let mut store = Store::load();
+        if crate::holiday::apply_season(&mut store.settings) {
+            store.settings_changed();
+        }
         let hwnd = window_handle(cc);
         let locked = store.settings.app_lock;
         let mut show_changelog = store.settings.last_seen_version != VERSION_LABEL;
+        // the tour comes first, what's new waits for the next launch
+        let mut show_tour = !store.settings.tour_seen && std::env::var_os("YOMIKAZE_START").is_none();
+        if show_tour {
+            show_changelog = false;
+        }
 
         // developer switch to open a screen directly, e.g. YOMIKAZE_START=browse or detail:<id>
         let mut router = Router::new();
@@ -276,6 +349,7 @@ impl YomikazeApp {
                     }
                 }
                 "history" => router.tab = Tab::History,
+                "updates" => router.tab = Tab::Updates,
                 "settings" => router.tab = Tab::Settings,
                 "downloads" => router.show_downloads(),
                 "credits" => {
@@ -290,7 +364,15 @@ impl YomikazeApp {
                     router.tab = Tab::Browse;
                     router.push(Route::Detail(MangaSummary::new(arg, "")));
                 }
+                "source" => {
+                    router.tab = Tab::Browse;
+                    router.push(Route::Ext(crate::ui::sources::ExtRoute::source(arg)));
+                }
                 "changelog" => show_changelog = true,
+                "tour" => {
+                    show_tour = true;
+                    crate::ui::tour::start_at(ctx, arg.parse().unwrap_or(0));
+                }
                 "read" => {
                     if let Some((manga, chapter)) = arg.split_once(':') {
                         let chapter = Chapter { id: chapter.to_string(), name: "Chapter".to_string(), date: None };
@@ -314,11 +396,13 @@ impl YomikazeApp {
                 router,
                 store,
                 hwnd,
+                show_tour,
                 anilist: AniList::start(ctx),
                 gallery,
                 anilist_token,
                 anilist_waiting: false,
                 anilist_sync_request: None,
+                feed: crate::feed::Feed::load(),
             },
             screens: Screens { settings: start_settings, ..Default::default() },
             reader: None,
@@ -330,6 +414,7 @@ impl YomikazeApp {
             was_minimized: false,
             was_online: true,
             sidebar_width: 0.0,
+            window_icon: Some(crate::holiday::icon_at_start()),
             title_bar: None,
             anilist_next_sync: Some(Instant::now() + std::time::Duration::from_secs(4)),
             anilist_poll: Instant::now(),
@@ -368,6 +453,7 @@ impl YomikazeApp {
         self.was_minimized = minimized;
 
         self.anilist_frame();
+        self.feed_frame(ctx);
 
         let awake = self.reader.is_some() && self.shared.store.settings.keep_awake;
         hello::keep_display_on(awake);
@@ -444,6 +530,24 @@ impl YomikazeApp {
         }
     }
 
+    // the library is checked for new chapters every few hours while the app is open
+    fn feed_frame(&mut self, ctx: &Context) {
+        if let Some(found) = self.shared.feed.poll() {
+            if found > 0 {
+                let text = if found == 1 { t("1 new chapter").to_string() } else { tf("{n} new chapters", &[("n", &found)]) };
+                self.shared.router.toast(text);
+            }
+        }
+        let due = crate::model::now() - self.shared.store.settings.feed_checked_at >= crate::feed::INTERVAL_SECS;
+        if due && self.splash_done && !self.locked && self.shared.feed.checking().is_none() {
+            // a little after the start, so opening the app stays quick
+            if self.started.elapsed().as_secs() >= 8 {
+                self.shared.check_for_new_chapters(ctx);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(9));
+        }
+    }
+
     // the title bar matches the top of the app, or the reader background while reading
     fn style_title_bar(&mut self, ctx: &Context) {
         let palette = Palette::of(ctx);
@@ -500,6 +604,13 @@ impl eframe::App for YomikazeApp {
             ctx.set_zoom_factor(self.shared.store.settings.ui_scale.clamp(0.75, 1.6));
             self.shared.router.theme_dirty = false;
         }
+        let christmas_icon = self.shared.store.settings.holiday_icon;
+        if self.window_icon != Some(christmas_icon) {
+            if let Some(icon) = crate::holiday::window_icon(christmas_icon) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
+            }
+            self.window_icon = Some(christmas_icon);
+        }
         self.style_title_bar(&ctx);
         self.shared.images.begin_frame(&ctx);
         self.handle_background_events(&ctx);
@@ -550,16 +661,16 @@ impl YomikazeApp {
 
         self.paint_background(ui, full, palette);
 
-        // a new page rises a little while it fades in
-        let t = (self.shared.router.pushed_at.elapsed().as_secs_f32() / 0.24).min(1.0);
+        // a new page glides in from the side it comes from while it fades in
+        let t = (self.shared.router.pushed_at.elapsed().as_secs_f32() / 0.32).min(1.0);
         if t < 1.0 {
             ctx.request_repaint();
         }
         let ease = theme::ease_out_cubic(t);
-        let moved = content.translate(vec2(0.0, 12.0 * (1.0 - ease)));
+        let moved = content.translate(self.shared.router.motion * (1.0 - ease));
         let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(moved).id_salt("content"));
         content_ui.set_clip_rect(content);
-        content_ui.set_opacity(0.25 + 0.75 * ease);
+        content_ui.set_opacity(0.15 + 0.85 * ease);
         self.route(&mut content_ui);
 
         let open = ((width - SIDEBAR_COMPACT) / (SIDEBAR_WIDE - SIDEBAR_COMPACT)).clamp(0.0, 1.0);
@@ -580,14 +691,28 @@ impl YomikazeApp {
                     .or_insert_with(|| detail::DetailState::new(manga.clone()));
                 detail::show(&mut inner, state, shared);
             }
+            Some(Route::Opds(route)) => {
+                let state = screens.opds.entry(route.key()).or_default();
+                crate::ui::opds::show(&mut inner, &route, state, shared);
+            }
+            Some(Route::Ext(route)) => {
+                let state = screens.ext.entry(route.key()).or_default();
+                crate::ui::sources::show(&mut inner, &route, state, shared);
+            }
+            Some(Route::User(id)) => {
+                let state = screens.users.entry(id).or_default();
+                crate::ui::social::user(&mut inner, id, state, shared);
+            }
             Some(Route::Stats) => stats::show(&mut inner, shared),
             Some(Route::Credits) => settings::credits(&mut inner, shared),
             Some(Route::Changelog) => settings::changelog_page(&mut inner, shared),
             None => match shared.router.tab {
                 Tab::Library => library::show(&mut inner, &mut screens.library, shared),
+                Tab::Updates => feed_screen::show(&mut inner, &mut screens.feed, shared),
                 Tab::Browse => browse::show(&mut inner, &mut screens.browse, shared),
                 Tab::Search => search::show(&mut inner, &mut screens.search, shared),
                 Tab::History => history::show(&mut inner, &mut screens.history, shared),
+                Tab::Friends => crate::ui::social::friends(&mut inner, &mut screens.friends, shared),
                 Tab::Settings => settings::show(&mut inner, &mut screens.settings, shared),
             },
         }
@@ -597,6 +722,7 @@ impl YomikazeApp {
         let settings = &self.shared.store.settings;
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, palette.background);
+        let christmas = settings.holiday_theme;
 
         if settings.wallpaper_rev > 0 {
             let url = store::wallpaper_url(settings.wallpaper_rev);
@@ -604,10 +730,18 @@ impl YomikazeApp {
             if let State::Ready(loaded) = self.shared.images.get(&url, Kind::Wide) {
                 paint_wallpaper(ui, &painter, loaded.first().id(), loaded.size, rect, zoom, ox, oy);
                 painter.rect_filled(rect, 0.0, palette.background.gamma_multiply(dim));
+                if christmas {
+                    crate::holiday::snow(ui.ctx(), &painter, rect, true);
+                }
                 return;
             }
         }
-        theme::backdrop(&painter, rect, palette);
+        if christmas {
+            crate::holiday::backdrop(&painter, rect, palette.dark);
+            crate::holiday::snow(ui.ctx(), &painter, rect, palette.dark);
+        } else {
+            theme::backdrop(&painter, rect, palette);
+        }
     }
 
     // open is 0 for the icon column and 1 for the full sidebar with labels
@@ -647,7 +781,13 @@ impl YomikazeApp {
 
         let first = rect.top() + 106.0;
         let step = 48.0;
-        let selected_index = Tab::ALL.iter().position(|t| *t == self.shared.router.tab).unwrap_or(0);
+        // friends only while anilist is connected
+        let connected = self.shared.anilist_token.is_some();
+        if !connected && self.shared.router.tab == Tab::Friends {
+            self.shared.router.select(Tab::Library);
+        }
+        let tabs: Vec<Tab> = Tab::ALL.into_iter().filter(|t| *t != Tab::Friends || connected).collect();
+        let selected_index = tabs.iter().position(|t| *t == self.shared.router.tab).unwrap_or(0);
         let target = first + step * selected_index as f32;
         let y = theme::spring(&ctx, Id::new("rail-indicator"), target, 20.0);
         let selected_row = Rect::from_min_max(pos2(row_left, y - 21.0), pos2(row_right, y + 21.0));
@@ -656,10 +796,11 @@ impl YomikazeApp {
         let stretch = (target - y).abs().min(26.0);
         painter.rect_filled(Rect::from_center_size(pos2(row_left + 3.0, y), vec2(3.5, 16.0 + stretch)), CornerRadius::same(2), palette.accent);
 
-        for (index, tab) in Tab::ALL.into_iter().enumerate() {
+        for (index, tab) in tabs.into_iter().enumerate() {
             let center_y = first + step * index as f32;
             let row = Rect::from_min_max(pos2(row_left, center_y - 21.0), pos2(row_right, center_y + 21.0));
             let response = ui.interact(row, Id::new(("rail-tab", index)), Sense::click());
+            crate::ui::tour::mark(&ctx, tab.tour_key(), row);
             let hover = ctx.animate_bool_with_time(response.id, response.hovered(), 0.12);
             let selected = index == selected_index;
             if hover > 0.0 && !selected {
@@ -672,8 +813,13 @@ impl YomikazeApp {
                 widgets::paint_line(&painter, pos2(label_x, center_y - 10.0), tab.title(), theme::bold_font(14.5), text.gamma_multiply(labels), label_room - 30.0);
             }
 
-            if tab == Tab::Library {
-                let active = self.shared.downloads.active_count();
+            let badge = match tab {
+                Tab::Library => self.shared.downloads.active_count(),
+                Tab::Updates => self.shared.feed.unseen(),
+                _ => 0,
+            };
+            {
+                let active = badge;
                 if active > 0 {
                     let fg = theme::readable_on(palette.accent);
                     if compact {
@@ -690,13 +836,46 @@ impl YomikazeApp {
             }
             let flyout = if compact { hover } else { 0.0 };
             rail_flyout(&ctx, pos2(column, center_y), rect.right(), flyout, tab.title(), None, palette);
-            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.clicked() {
                 self.shared.router.select(tab);
+            }
+            // a double click on history continues the last read series
+            if tab == Tab::History && response.double_clicked() {
+                if let Some(manga) = self.shared.store.history().first().map(|m| (*m).clone()) {
+                    self.shared.router.resume(&manga);
+                }
             }
         }
 
         // bottom group, laid out from the bottom up
         let mut bottom = rect.bottom() - 14.0;
+
+        // your anilist picture, opens your profile; only with anilist connected
+        if let Some(token) = self.shared.anilist_token.clone() {
+            if let Some(profile) = crate::ui::social::my_profile(&ctx, &token) {
+                let center_y = bottom - 22.0;
+                let row = Rect::from_min_max(pos2(row_left, center_y - 22.0), pos2(row_right, center_y + 22.0));
+                let response = ui.interact(row, Id::new("rail-profile"), Sense::click());
+                let hover = ctx.animate_bool_with_time(response.id, response.hovered(), 0.12);
+                if hover > 0.0 {
+                    painter.rect_filled(row, CornerRadius::same(12), palette.quaternary.gamma_multiply(hover));
+                }
+                let picture = Rect::from_center_size(pos2(column, center_y), Vec2::splat(32.0));
+                crate::ui::social::avatar(ui, &mut self.shared, profile.avatar.as_deref(), picture, palette);
+                painter.circle_stroke(picture.center(), 16.5, Stroke::new(1.5, palette.accent.gamma_multiply(0.6 + 0.4 * hover)));
+                if labels > 0.0 {
+                    widgets::paint_line(&painter, pos2(label_x, center_y - 17.0), &profile.name, theme::bold_font(14.0), palette.text.gamma_multiply(labels), label_room);
+                    widgets::paint_line(&painter, pos2(label_x, center_y + 1.0), t("Your profile"), theme::font(12.0), palette.secondary.gamma_multiply(labels), label_room);
+                }
+                let flyout = if compact { hover } else { 0.0 };
+                rail_flyout(&ctx, pos2(column, center_y), rect.right(), flyout, &profile.name, Some(t("Your profile")), palette);
+                if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.shared.router.push(Route::User(profile.id));
+                }
+                bottom = row.top() - 14.0;
+            }
+        }
 
         let last = self.shared.store.history().first().map(|m| (*m).clone());
         if let Some(manga) = last {
@@ -829,7 +1008,13 @@ impl YomikazeApp {
             return;
         }
 
-        if self.show_changelog {
+        if self.shared.show_tour {
+            if crate::ui::tour::show(ctx, palette, &mut self.shared.router) {
+                self.shared.show_tour = false;
+                self.shared.store.settings.tour_seen = true;
+                self.shared.store.settings_changed();
+            }
+        } else if self.show_changelog {
             let modal = egui::Modal::new(Id::new("changelog-modal"))
                 .backdrop_color(Color32::from_black_alpha(140))
                 .frame(theme::modal_frame(palette))

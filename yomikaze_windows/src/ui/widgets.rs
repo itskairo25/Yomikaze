@@ -12,6 +12,11 @@ use crate::i18n::t;
 
 // cropped to fill rect
 pub fn paint_fill(ui: &Ui, texture: &TextureHandle, texture_size: Vec2, rect: Rect, radius: u8, tint: Color32) {
+    paint_fill_corners(ui, texture, texture_size, rect, CornerRadius::same(radius), tint);
+}
+
+// like paint_fill, with each corner rounded on its own
+pub fn paint_fill_corners(ui: &Ui, texture: &TextureHandle, texture_size: Vec2, rect: Rect, corners: CornerRadius, tint: Color32) {
     let target = rect.width() / rect.height().max(1.0);
     let source = texture_size.x / texture_size.y.max(1.0);
     let uv = if source > target {
@@ -23,7 +28,7 @@ pub fn paint_fill(ui: &Ui, texture: &TextureHandle, texture_size: Vec2, rect: Re
     };
     egui::Image::from_texture((texture.id(), texture_size))
         .uv(uv)
-        .corner_radius(CornerRadius::same(radius))
+        .corner_radius(corners)
         .tint(tint)
         .paint_at(ui, rect);
 }
@@ -92,6 +97,15 @@ pub fn paint_cover(ui: &Ui, images: &mut Images, manga_id: &str, rect: Rect, rad
     );
 }
 
+// a picture by its address, for catalog rows that aren't a series yet
+pub fn paint_thumbnail(ui: &Ui, images: &mut Images, url: &str, rect: Rect, radius: u8) {
+    let palette = Palette::of(ui.ctx());
+    ui.painter().rect_filled(rect, CornerRadius::same(radius), palette.quaternary);
+    let state = images.get(url, Kind::Cover);
+    paint_image(ui, state, rect, radius, Color32::WHITE);
+}
+
+#[allow(dead_code)]
 pub fn paint_blurred_cover(ui: &Ui, images: &mut Images, manga_id: &str, rect: Rect, radius: u8, alpha: f32) {
     let url = source::cover_url(manga_id, true);
     if let State::Ready(loaded) = images.get(&url, Kind::Blur) {
@@ -163,13 +177,23 @@ pub fn chip(ui: &mut Ui, text: &str, glyph: Option<&str>) -> Response {
 }
 
 pub fn pill(ui: &mut Ui, text: &str, glyph: Option<&str>, selected: bool, min_width: f32) -> Response {
-    let palette = Palette::of(ui.ctx());
-    let label = match glyph {
-        Some(g) => format!("{g}  {text}"),
-        None => text.to_string(),
-    };
+    pill_tinted(ui, text, glyph, selected, min_width, None)
+}
+
+// a pill whose glyph, and fill when selected, take their own color
+pub fn pill_tinted(ui: &mut Ui, text: &str, glyph: Option<&str>, selected: bool, min_width: f32, tint: Option<Color32>) -> Response {
+    let mut palette = Palette::of(ui.ctx());
+    if let Some(tint) = tint {
+        palette.accent = tint;
+    }
     let fg = if selected { theme::readable_on(palette.accent) } else { palette.text };
-    let galley = ui.painter().layout_no_wrap(label, theme::bold_font(14.0), fg);
+    let mut job = egui::text::LayoutJob::default();
+    if let Some(g) = glyph {
+        let glyph_color = if selected || tint.is_none() { fg } else { palette.accent };
+        job.append(&format!("{g}  "), 0.0, egui::TextFormat::simple(theme::bold_font(14.0), glyph_color));
+    }
+    job.append(text, 0.0, egui::TextFormat::simple(theme::bold_font(14.0), fg));
+    let galley = ui.painter().layout_job(job);
     let size = vec2((galley.size().x + 32.0).max(min_width), 38.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let t = ui.ctx().animate_bool_with_time(response.id.with("sel"), selected, 0.18);
@@ -187,6 +211,52 @@ pub fn pill(ui: &mut Ui, text: &str, glyph: Option<&str>, selected: bool, min_wi
     }
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+// a rounded glass field with a glyph on the left and a clear button, the look of every search box.
+// returns the text edit's response
+pub fn search_bar(ui: &mut Ui, text: &mut String, glyph: &str, hint: &str, width: f32, height: f32) -> Response {
+    let palette = Palette::of(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let id = ui.id().with(("search-bar", rect.min.x as i32, rect.min.y as i32));
+    let focused = ui.ctx().animate_bool_with_time(id.with("focus"), ui.memory(|m| m.has_focus(id)), 0.15);
+    ui.painter().rect_filled(rect, CornerRadius::same(255), palette.glass_strong.gamma_multiply(0.85));
+    let stroke = lerp_color(palette.glass_stroke, palette.accent.gamma_multiply(0.8), focused);
+    ui.painter().rect_stroke(rect, CornerRadius::same(255), Stroke::new(1.0 + focused * 0.5, stroke), StrokeKind::Inside);
+    let glyph_size = (height * 0.38).clamp(14.0, 20.0);
+    let left = height * 0.42 + 4.0;
+    ui.painter().text(rect.left_center() + vec2(left, 0.0), Align2::CENTER_CENTER, glyph, theme::icon_font(glyph_size), palette.secondary);
+
+    let clear_room = if text.is_empty() { 14.0 } else { height * 0.8 };
+    let edit_rect = Rect::from_min_max(
+        rect.min + vec2(left + glyph_size * 0.5 + 10.0, 4.0),
+        rect.max - vec2(clear_room, 4.0),
+    );
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
+    let response = child.add(
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .hint_text(hint)
+            .frame(egui::Frame::NONE)
+            .font(theme::font((height * 0.36).clamp(14.0, 17.0)))
+            .desired_width(edit_rect.width())
+            .vertical_align(egui::Align::Center)
+            .min_size(vec2(edit_rect.width(), edit_rect.height())),
+    );
+    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        text.clear();
+    }
+    if !text.is_empty() {
+        let clear = Rect::from_center_size(rect.right_center() - vec2(height * 0.45, 0.0), Vec2::splat(height * 0.6));
+        let clear_response = ui.interact(clear, id.with("clear"), Sense::click());
+        let color = if clear_response.hovered() { palette.text } else { palette.secondary };
+        ui.painter().text(clear.center(), Align2::CENTER_CENTER, icon::X_CIRCLE, theme::icon_font(glyph_size), color);
+        if clear_response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            text.clear();
+            response.request_focus();
+        }
+    }
+    response
 }
 
 // a smaller selectable pill, for long rows of choices

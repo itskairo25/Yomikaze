@@ -15,22 +15,37 @@ final class WallpaperStore {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         fileURL = support.appendingPathComponent("wallpaper.jpg")
-        if let data = try? Data(contentsOf: fileURL) {
-            image = UIImage(data: data)
+        // read and decoded off the main thread, at the size the screen needs, so drawing it later is free
+        let file = fileURL
+        let width = Self.displayWidth
+        Task {
+            let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard let data = try? Data(contentsOf: file) else { return nil }
+                return ImageDecoder.decode(data, maxWidth: width)
+            }.value
+            if image == nil {
+                image = decoded
+            }
         }
+    }
+
+    // the saved file stays big for zooming in the editor, what's drawn is about the screen's width
+    private static var displayWidth: CGFloat {
+        UIDevice.current.userInterfaceIdiom == .pad ? 2100 : 1500
     }
 
     // scaled down and saved off the main thread, returns a matching accent
     @discardableResult
     func set(_ data: Data) async -> Color? {
         let target = fileURL
+        let width = Self.displayWidth
         let result = await Task.detached(priority: .userInitiated) { () -> (UIImage, Color?)? in
             // big enough to stay sharp on the largest iphone and ipad screens
             guard let scaled = ImageDecoder.decode(data, maxWidth: 2800) else { return nil }
-            if let jpeg = scaled.jpegData(compressionQuality: 0.85) {
-                try? jpeg.write(to: target, options: .atomic)
-            }
-            return (scaled, WallpaperStore.accent(matching: scaled))
+            guard let jpeg = scaled.jpegData(compressionQuality: 0.85) else { return nil }
+            try? jpeg.write(to: target, options: .atomic)
+            let shown = ImageDecoder.decode(jpeg, maxWidth: width) ?? scaled
+            return (shown, WallpaperStore.accent(matching: shown))
         }.value
         guard let result else { return nil }
         image = result.0

@@ -6,11 +6,18 @@ mod app;
 mod backup;
 mod downloads;
 mod hello;
+mod holiday;
+mod feed;
 mod i18n;
 mod icons;
 mod images;
+mod local;
+mod log;
 mod model;
 mod net;
+mod ext;
+mod opds;
+mod social;
 mod source;
 mod store;
 mod wallpapers;
@@ -37,12 +44,10 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     }
+    log::install_panic_hook();
+    log::info(format!("started {}", app::VERSION_LABEL));
     hello::register_app_id();
-    let icon = image::load_from_memory(include_bytes!("../assets/icon.png")).ok().map(|image| {
-        let image = image.resize(256, 256, image::imageops::FilterType::Lanczos3).to_rgba8();
-        let (width, height) = image.dimensions();
-        egui::IconData { rgba: image.into_raw(), width, height }
-    });
+    let icon = holiday::window_icon(holiday::icon_at_start());
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Yomikaze")

@@ -18,6 +18,18 @@ final class AppRouter {
     var selectedTab: AppTab = .library
     var librarySection: LibrarySection = .saved
     var reader: ReaderRequest?
+    // set from settings to take the tour again
+    var tourRequested = false
+    // a title to look up in search, from the friends page
+    var searchRequest: String?
+    // your anilist profile and friends, opened from the picture at the top
+    var showProfile = false
+
+    func search(_ title: String) {
+        showProfile = false
+        searchRequest = title
+        selectedTab = .search
+    }
 
     func open(_ chapter: Chapter, in chapters: [Chapter], mangaID: String, mangaTitle: String) {
         reader = ReaderRequest(mangaID: mangaID, mangaTitle: mangaTitle, chapters: chapters, chapter: chapter)
@@ -59,11 +71,14 @@ struct RootView: View {
     @State private var showSplash = true
     @State private var showOfflineToast = false
     @State private var showChangelog = false
+    @State private var showTour = false
     @State private var wasInBackground = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openURL) private var openURL
     @State private var didCheckConnectionAtLaunch = false
+    // when the history tab was last tapped, a second tap right after continues reading
+    @State private var historyTappedAt = Date.distantPast
     @Query private var recentlyRead: [SavedManga]
     @AppStorage(SettingsKey.accent) private var accentRaw = AccentChoice.yoru.rawValue
     @AppStorage(SettingsKey.customAccent) private var customAccentHex = AppTheme.defaultCustomAccent
@@ -83,6 +98,14 @@ struct RootView: View {
         ZStack {
             tabs
 
+            if showTour && !showSplash {
+                TourOverlay(router: router) {
+                    showTour = false
+                }
+                .transition(.opacity)
+                .zIndex(2)
+            }
+
             if showSplash {
                 SplashView()
                     .transition(.opacity)
@@ -97,12 +120,23 @@ struct RootView: View {
             }
         }
         .task {
+            // the source records are read while the splash shows, not on the first cover drawn
+            Task.detached(priority: .userInitiated) {
+                _ = SourceStore.shared
+            }
             try? await Task.sleep(nanoseconds: 1_250_000_000)
             withAnimation(.easeOut(duration: 0.35)) {
                 showSplash = false
             }
             didCheckConnectionAtLaunch = true
-            if Changelog.shouldPresent {
+            // the christmas icon goes back to the usual one after the holidays
+            if !Holiday.inSeason && Holiday.usesIcon {
+                await Holiday.setIcon(false)
+            }
+            // the tour comes first, what's new waits for the next launch
+            if Tour.shouldPresent {
+                showTour = true
+            } else if Changelog.shouldPresent {
                 Changelog.markSeen()
                 showChangelog = true
             }
@@ -112,6 +146,11 @@ struct RootView: View {
             }
             AniListSync.shared.container = modelContext.container
             Task { await AniListSync.shared.syncIfDue() }
+            // new chapters of the library, a little after launch so the first screen loads first
+            Task {
+                try? await Task.sleep(for: .seconds(8))
+                await checkFeed()
+            }
         }
         .onAppear {
             AppLockController.shared.lock()
@@ -126,10 +165,18 @@ struct RootView: View {
                 wasInBackground = false
                 AppLockController.shared.unlock()
                 Task { await AniListSync.shared.syncIfDue() }
+                Task { await checkFeed() }
             }
         }
         .sheet(isPresented: $showChangelog) {
             ChangelogSheet()
+        }
+        .onChange(of: router.tourRequested) { _, requested in
+            guard requested else { return }
+            router.tourRequested = false
+            withAnimation(.easeOut(duration: 0.25)) {
+                showTour = true
+            }
         }
         // a series was just finished: offer to rate it on anilist
         .alert(
@@ -167,7 +214,7 @@ struct RootView: View {
     }
 
     private var tabs: some View {
-        TabView(selection: $router.selectedTab) {
+        TabView(selection: tabSelection) {
             Tab(tr("Library"), systemImage: "books.vertical.fill", value: AppTab.library) {
                 NavigationStack {
                     LibraryView()
@@ -196,15 +243,46 @@ struct RootView: View {
         }
         // a sidebar on ipad, the tab bar on iphone
         .tabViewStyle(.sidebarAdaptable)
+        .sensoryFeedback(.selection, trigger: router.selectedTab)
         .tabBarMinimizeBehavior(.onScrollDown)
         .tabViewBottomAccessory(isEnabled: recentlyRead.first != nil) {
             ContinueReadingAccessory(manga: recentlyRead.first, router: router)
         }
         .environment(router)
+        .sheet(isPresented: $router.showProfile) {
+            ProfileSheet()
+                .environment(router)
+        }
         .fullScreenCover(item: $router.reader) { request in
             ReaderView(request: request)
                 .environment(router)
         }
+    }
+
+    // the setter also runs when the selected tab is tapped again
+    private var tabSelection: Binding<AppTab> {
+        Binding(
+            get: { router.selectedTab },
+            set: { tab in
+                if tab == .history {
+                    let now = Date()
+                    if now.timeIntervalSince(historyTappedAt) < 0.45, let manga = recentlyRead.first {
+                        historyTappedAt = .distantPast
+                        router.resume(manga)
+                    } else {
+                        historyTappedAt = now
+                    }
+                }
+                router.selectedTab = tab
+            }
+        )
+    }
+
+    // looks for new chapters when the last check is a few hours old
+    private func checkFeed() async {
+        let descriptor = FetchDescriptor<SavedManga>(predicate: #Predicate<SavedManga> { $0.inLibrary })
+        let series = ((try? modelContext.fetch(descriptor)) ?? []).map { (id: $0.mangaID, title: $0.title) }
+        await FeedStore.shared.checkIfDue(series: series)
     }
 
     private var accentKey: String {

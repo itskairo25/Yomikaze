@@ -1,6 +1,6 @@
 [package]
 name = "yomikaze"
-version = "0.2.7"
+version = "0.3.0"
 edition = "2024"
 description = "Yomikaze - manga reader for Windows"
 
@@ -16,7 +16,7 @@ sha2 = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 ab_glyph = "0.2"
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3", features = ["json", "cookies", "brotli"] }
 arboard = "3"
 dirs = "7"
 chrono = "0.4"
@@ -25,6 +25,12 @@ open = "5"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_WinRT", "Win32_System_Power", "Win32_UI_Shell", "Security_Credentials_UI", "Foundation", "Win32_Graphics_Dwm", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_System_Threading"] }
 raw-window-handle = "0.6"
 windows-future = "0.3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+url = "2"
+wasmi = "2"
+scraper = { version = "0.29", default-features = false }
+ego-tree = "0.11"
 
 [build-dependencies]
 winresource = "0.1"

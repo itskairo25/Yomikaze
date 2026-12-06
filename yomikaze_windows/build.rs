@@ -1,10 +1,11 @@
 // embeds the icon and version info into the exe
 fn main() {
-    println!("cargo:rerun-if-changed=assets/icon.ico");
+    // the christmas icon this season, assets/icon.ico is the usual one
+    println!("cargo:rerun-if-changed=assets/icon_christmas.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut resource = winresource::WindowsResource::new();
         resource
-            .set_icon("assets/icon.ico")
+            .set_icon("assets/icon_christmas.ico")
             .set("ProductName", "Yomikaze")
             .set("FileDescription", "Yomikaze - manga reader (hotfix)")
             // the file properties show the hotfix too, the numeric version stays the same

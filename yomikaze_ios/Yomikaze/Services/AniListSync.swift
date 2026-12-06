@@ -141,6 +141,7 @@ final class AniListSync {
 
     func disconnect() {
         pushTask?.cancel()
+        MyAniListProfile.shared.profile = nil
         Keychain.delete()
         UserDefaults.standard.removeObject(forKey: Key.user)
         token = nil
@@ -292,7 +293,9 @@ final class AniListSync {
             let done = item.completed ? number : number - 1
             read[item.mangaID] = max(read[item.mangaID] ?? 0, done)
         }
+        // imported series aren't on anilist
         return all
+            .filter { WeebCentral.hasUpdates($0.mangaID) }
             .filter { only?.contains($0.mangaID) ?? true }
             .map { Local(manga: $0, progress: max(read[$0.mangaID] ?? 0, 0), started: $0.hasHistory || read[$0.mangaID] != nil) }
     }
@@ -456,16 +459,16 @@ final class AniListSync {
         return (data?["Media"] as? [String: Any])?["id"] as? Int
     }
 
-    // finds the weebcentral series for an anilist entry
+    // finds the series for an anilist entry in the installed sources, by its title
     private func findOnSite(id: Int, titles: [String]) async -> MangaDetail? {
         let wanted = Set(titles.map(Self.normalize))
-        for title in titles.prefix(2) {
-            await waitForSite()
-            guard let page = try? await WeebCentral.shared.search(text: title, sort: .bestMatch, includeAdult: true) else { continue }
-            for card in page.items.prefix(3) {
-                guard let found = await detail(card.id) else { continue }
-                if found.anilistID == id || (found.anilistID == nil && wanted.contains(Self.normalize(found.title))) {
-                    return found
+        for source in SourceManager.installed {
+            for title in titles.prefix(2) {
+                guard let page = try? await SourceManager.search(source: source.id, query: title, page: 1) else { continue }
+                for card in page.items.prefix(5) where wanted.contains(Self.normalize(card.title)) {
+                    if let found = await detail(card.id) {
+                        return found
+                    }
                 }
             }
         }
@@ -487,10 +490,16 @@ final class AniListSync {
     }
 
     // stays under the 30 requests per minute limit and waits out 429 answers
-    private func api(_ query: String, _ variables: [String: Any]) async throws -> [String: Any] {
+    // for the profile and friends pages, which only read and follow
+    func socialRequest(_ query: String, _ variables: [String: Any]) async throws -> [String: Any] {
+        guard token != nil else { throw SyncError.rejected }
+        return try await api(query, variables, spacing: 0.7)
+    }
+
+    private func api(_ query: String, _ variables: [String: Any], spacing: Double = 2.1) async throws -> [String: Any] {
         for _ in 0..<3 {
             if let last = lastRequest {
-                let gap = 2.1 - Date().timeIntervalSince(last)
+                let gap = spacing - Date().timeIntervalSince(last)
                 if gap > 0 {
                     try? await Task.sleep(for: .seconds(gap))
                 }

@@ -28,6 +28,14 @@ struct AniListSection: View {
                 Text(tr("AniList isn't set up in this build."))
                     .foregroundStyle(.secondary)
             } else if let user = sync.user, sync.isConnected {
+                if let profile = MyAniListProfile.shared.profile {
+                    ZoomLink {
+                        AniListUserView(userID: profile.id)
+                    } label: {
+                        ProfileCard(profile: profile)
+                    }
+                    .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
+                }
                 LabeledContent(tr("Account"), value: user.name)
                 LabeledContent(tr("Status"), value: status)
                 Button {
@@ -58,6 +66,9 @@ struct AniListSection: View {
             Text("AniList")
         } footer: {
             Text(tr("Syncs your manga list, favourites and reading progress with AniList. Nothing is ever deleted from your AniList."))
+        }
+        .task(id: sync.user?.id) {
+            await MyAniListProfile.shared.refresh()
         }
     }
 

@@ -99,6 +99,79 @@ extension ModelContext {
         return (try? fetch(descriptor))?.first
     }
 
+    // a series opened from a different source than it was read in before (for example the old
+    // built-in weebcentral) has another id and starts empty. this brings the earlier reading over,
+    // matched by title and chapter number. returns true when something was brought over.
+    @discardableResult
+    func adoptEarlier(mangaID: String, title: String, chapters: [Chapter]) -> Bool {
+        func simplified(_ text: String) -> String {
+            String(text.lowercased().filter { $0.isLetter || $0.isNumber })
+        }
+        let wanted = simplified(title)
+        guard !chapters.isEmpty, !wanted.isEmpty else { return false }
+        var mine = FetchDescriptor<ChapterProgress>(predicate: #Predicate<ChapterProgress> { $0.mangaID == mangaID })
+        mine.fetchLimit = 1
+        if let count = try? fetchCount(mine), count > 0 { return false }
+
+        let saved = (try? fetch(FetchDescriptor<SavedManga>(predicate: #Predicate<SavedManga> { $0.hasHistory || $0.inLibrary }))) ?? []
+        guard let old = saved
+            .filter({ $0.mangaID != mangaID && simplified($0.title) == wanted })
+            .max(by: { $0.lastReadAt < $1.lastReadAt })
+        else { return false }
+
+        // newest first, so a number shared by a .5 chapter keeps the main one
+        var byNumber: [Int: Chapter] = [:]
+        for chapter in chapters.reversed() {
+            if let number = AniListSync.chapterNumber(chapter.name) {
+                byNumber[number] = chapter
+            }
+        }
+        let oldID = old.mangaID
+        let earlier = (try? fetch(FetchDescriptor<ChapterProgress>(predicate: #Predicate<ChapterProgress> { $0.mangaID == oldID }))) ?? []
+        for item in earlier {
+            guard let number = AniListSync.chapterNumber(item.chapterName), let chapter = byNumber[number],
+                  progress(chapterID: chapter.id) == nil else { continue }
+            let copy = ChapterProgress(chapterID: chapter.id, mangaID: mangaID, chapterName: chapter.name,
+                                       page: item.page, pageCount: item.pageCount, completed: item.completed)
+            copy.updatedAt = item.updatedAt
+            insert(copy)
+        }
+
+        let entry = upsertManga(id: mangaID, title: title)
+        var tookHistory = false
+        if old.hasHistory, !entry.hasHistory,
+           let number = AniListSync.chapterNumber(old.lastChapterName), let chapter = byNumber[number] {
+            entry.hasHistory = true
+            entry.lastReadAt = old.lastReadAt
+            entry.lastChapterID = chapter.id
+            entry.lastChapterName = chapter.name
+            entry.lastPage = old.lastPage
+            entry.lastPageCount = old.lastPageCount
+            tookHistory = true
+        }
+        let tookLibrary = old.inLibrary && !entry.inLibrary
+        if tookLibrary {
+            entry.inLibrary = true
+            entry.dateAdded = old.dateAdded
+            entry.category = old.category
+        }
+        if entry.author.isEmpty {
+            entry.author = old.author
+        }
+        if entry.anilistID == nil {
+            entry.anilistID = old.anilistID
+        }
+        // the old entry would show up twice otherwise, its chapter progress stays as it was
+        if tookHistory {
+            old.hasHistory = false
+        }
+        if tookLibrary {
+            old.inLibrary = false
+        }
+        try? save()
+        return tookHistory || tookLibrary || !earlier.isEmpty
+    }
+
     func upsertManga(id: String, title: String) -> SavedManga {
         if let existing = savedManga(id) {
             return existing

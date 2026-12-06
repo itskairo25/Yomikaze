@@ -34,6 +34,8 @@ pub mod disk {
 
     // keep stores the file in the permanent downloads folder
     pub fn bytes(url: &str, keep: bool) -> Result<Vec<u8>, String> {
+        // a cropped or halved page comes from the same file as the page itself
+        let url = base_url(url);
         if let Some(path) = url.strip_prefix("file:") {
             // ?rev only makes the cache key unique
             let path = path.split('?').next().unwrap_or(path);
@@ -96,6 +98,121 @@ pub mod disk {
     }
 }
 
+// a page drawn differently: its plain borders cut off, or one half of a two-page drawing.
+// the change rides along in the link, so it gets its own place in the texture cache while the
+// file on disk stays the one of the page.
+const VARIANT: &str = "#yk=";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Half {
+    Left,
+    Right,
+}
+
+pub fn variant(url: &str, crop: bool, half: Option<Half>) -> String {
+    let url = base_url(url);
+    let mut ops = String::new();
+    if crop {
+        ops.push('c');
+    }
+    match half {
+        Some(Half::Left) => ops.push('l'),
+        Some(Half::Right) => ops.push('r'),
+        None => {}
+    }
+    if ops.is_empty() { url.to_string() } else { format!("{url}{VARIANT}{ops}") }
+}
+
+pub fn base_url(url: &str) -> &str {
+    url.split_once(VARIANT).map_or(url, |(base, _)| base)
+}
+
+pub fn half_of(url: &str) -> Option<Half> {
+    let ops = url.split_once(VARIANT)?.1;
+    if ops.contains('l') {
+        Some(Half::Left)
+    } else if ops.contains('r') {
+        Some(Half::Right)
+    } else {
+        None
+    }
+}
+
+fn crops(url: &str) -> bool {
+    url.split_once(VARIANT).is_some_and(|(_, ops)| ops.contains('c'))
+}
+
+// how many plain white or black rows / columns surround the drawing. scans from each edge until a
+// line has real content in it, never cuts more than a third of a side.
+fn border_box(image: &image::RgbaImage) -> Option<(u32, u32, u32, u32)> {
+    let (width, height) = image.dimensions();
+    if width < 64 || height < 64 {
+        return None;
+    }
+    let luma = |x: u32, y: u32| {
+        let p = image.get_pixel(x, y);
+        (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000
+    };
+    // the corners decide whether the border is white or black
+    let corners = [luma(1, 1), luma(width - 2, 1), luma(1, height - 2), luma(width - 2, height - 2)];
+    let white = corners.iter().filter(|c| **c >= 232).count() >= 3;
+    let black = corners.iter().filter(|c| **c <= 24).count() >= 3;
+    if !white && !black {
+        return None;
+    }
+    let plain = |value: u32| if white { value >= 226 } else { value <= 30 };
+    // a line counts as border when nearly every sampled pixel is plain (allows scan specks)
+    let row_plain = |y: u32| {
+        let total = (width / 2).max(1);
+        let hits = (0..width).step_by(2).filter(|x| plain(luma(*x, y))).count() as u32;
+        hits * 1000 >= total * 995
+    };
+    let column_plain = |x: u32| {
+        let total = (height / 2).max(1);
+        let hits = (0..height).step_by(2).filter(|y| plain(luma(x, *y))).count() as u32;
+        hits * 1000 >= total * 995
+    };
+    let mut top = 0;
+    while top < height / 3 && row_plain(top) {
+        top += 1;
+    }
+    let mut bottom = height;
+    while bottom > height - height / 3 && row_plain(bottom - 1) {
+        bottom -= 1;
+    }
+    let mut left = 0;
+    while left < width / 3 && column_plain(left) {
+        left += 1;
+    }
+    let mut right = width;
+    while right > width - width / 3 && column_plain(right - 1) {
+        right -= 1;
+    }
+    // a thin margin keeps the drawing from touching the screen edge
+    let pad = 2;
+    let (left, top) = (left.saturating_sub(pad), top.saturating_sub(pad));
+    let (right, bottom) = ((right + pad).min(width), (bottom + pad).min(height));
+    let changed = left > 0 || top > 0 || right < width || bottom < height;
+    (changed && right > left + 32 && bottom > top + 32).then_some((left, top, right - left, bottom - top))
+}
+
+// applies the variant of a page: the half first, then the border crop
+fn process(image: image::DynamicImage, url: &str) -> image::DynamicImage {
+    let mut image = image;
+    if let Some(half) = half_of(url) {
+        let width = image.width() / 2;
+        let x = if half == Half::Left { 0 } else { image.width() - width };
+        image = image.crop_imm(x, 0, width, image.height());
+    }
+    if crops(url) {
+        let rgba = image.to_rgba8();
+        if let Some((x, y, w, h)) = border_box(&rgba) {
+            image = image::DynamicImage::ImageRgba8(rgba).crop_imm(x, y, w, h);
+        }
+    }
+    image
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     let units = ["bytes", "KB", "MB", "GB"];
     let mut value = bytes as f64;
@@ -144,8 +261,8 @@ struct Decoded {
     tiles: Vec<ColorImage>,
 }
 
-fn decode(bytes: &[u8], kind: Kind) -> Result<Decoded, String> {
-    let image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+fn decode(bytes: &[u8], kind: Kind, url: &str) -> Result<Decoded, String> {
+    let image = process(image::load_from_memory(bytes).map_err(|e| e.to_string())?, url);
     let max_width = kind.max_width();
     let mut image = if image.width() > max_width {
         let height = (image.height() as f64 * max_width as f64 / image.width() as f64).round().max(1.0) as u32;
@@ -231,7 +348,10 @@ impl Images {
                 loop {
                     let next = jobs.lock().ok().and_then(|rx| rx.recv().ok());
                     let Some(key) = next else { break };
-                    let result = disk::bytes(&key.0, false).and_then(|bytes| decode(&bytes, key.1));
+                    let result = disk::bytes(&key.0, false).and_then(|bytes| decode(&bytes, key.1, &key.0));
+                    if let Err(error) = &result {
+                        crate::log::warn(format!("image failed: {} ({error})", base_url(&key.0)));
+                    }
                     if results.send((key, result)).is_err() {
                         break;
                     }
@@ -336,5 +456,39 @@ impl Images {
         for key in failed {
             self.slots.remove(&key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variants_keep_the_page_link() {
+        let url = "https://example.com/page/01.png";
+        let left = variant(url, true, Some(Half::Left));
+        assert_eq!(base_url(&left), url);
+        assert_eq!(half_of(&left), Some(Half::Left));
+        assert!(crops(&left));
+        assert_eq!(variant(url, false, None), url);
+        // a variant of a variant replaces it
+        assert_eq!(variant(&left, false, Some(Half::Right)), format!("{url}#yk=r"));
+    }
+
+    #[test]
+    fn white_borders_are_cut_and_drawings_kept() {
+        // a 200x300 white page with a black drawing from (40, 50) to (160, 250)
+        let mut page = image::RgbaImage::from_pixel(200, 300, image::Rgba([255, 255, 255, 255]));
+        for y in 50..250 {
+            for x in 40..160 {
+                page.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        let (x, y, w, h) = border_box(&page).expect("border found");
+        assert_eq!((x, y), (38, 48));
+        assert_eq!((w, h), (124, 204));
+        // a page full of drawing up to the edges stays as it is
+        let full = image::RgbaImage::from_pixel(200, 300, image::Rgba([120, 80, 60, 255]));
+        assert!(border_box(&full).is_none());
     }
 }

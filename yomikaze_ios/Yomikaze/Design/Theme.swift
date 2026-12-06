@@ -27,6 +27,27 @@ enum SettingsKey {
     static let readerWidth = "readerWidth"
     static let appLock = "appLock"
     static let libraryCategories = "libraryCategories"
+    // "name<tab>icon<tab>color" lines, the look of each category
+    static let libraryCategoryIcons = "libraryCategoryIcons"
+    // paged mode with one page on screen
+    static let readerCrop = "readerCrop"
+    static let readerSplit = "readerSplit"
+    static let readerSplitReverse = "readerSplitReverse"
+    // points per second
+    static let readerAutoScrollSpeed = "readerAutoScrollSpeed"
+    static let readerPreload = "readerPreload"
+    static let readerDoubleTapZoom = "readerDoubleTapZoom"
+    static let readerHideOnScroll = "readerHideOnScroll"
+    static let readerSwipeToClose = "readerSwipeToClose"
+    static let readerLiveText = "readerLiveText"
+    // "grid" or "list"
+    static let libraryView = "libraryView"
+    // 0 picks by itself
+    static let libraryColumns = "libraryColumns"
+    // LibraryFilter raw values, one per line
+    static let libraryFilters = "libraryFilters"
+    // json list of FilterGroup
+    static let libraryFilterGroups = "libraryFilterGroups"
 }
 
 enum AccentChoice: String, CaseIterable, Identifiable {
@@ -119,7 +140,9 @@ struct AmbientBackground: View {
     @AppStorage(SettingsKey.wallpaperZoom) private var wallpaperZoom = 1.0
     @AppStorage(SettingsKey.wallpaperX) private var wallpaperX = 0.0
     @AppStorage(SettingsKey.wallpaperY) private var wallpaperY = 0.0
+    @AppStorage(Holiday.themeKey) private var holiday = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let wallpaper = WallpaperStore.shared
 
@@ -133,6 +156,23 @@ struct AmbientBackground: View {
                 WallpaperImage(image: image, zoom: wallpaperZoom, offsetX: wallpaperX, offsetY: wallpaperY)
                 Color(uiColor: .systemBackground)
                     .opacity(wallpaperDim)
+            } else if holiday {
+                // red light from the top, a green glow rising from the bottom
+                LinearGradient(
+                    colors: [Holiday.red.opacity(colorScheme == .dark ? 0.32 : 0.20), Holiday.red.opacity(0)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 440)
+                VStack {
+                    Spacer()
+                    LinearGradient(
+                        colors: [Holiday.green.opacity(0), Holiday.green.opacity(colorScheme == .dark ? 0.26 : 0.16)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 360)
+                }
             } else {
                 LinearGradient(
                     colors: [accent.opacity(colorScheme == .dark ? 0.30 : 0.20), accent.opacity(0)],
@@ -140,6 +180,11 @@ struct AmbientBackground: View {
                     endPoint: .bottom
                 )
                 .frame(height: 440)
+            }
+
+            if holiday && !reduceMotion {
+                SnowfallView(dark: colorScheme == .dark || wallpaper.image != nil)
+                    .allowsHitTesting(false)
             }
         }
         .ignoresSafeArea()
@@ -190,6 +235,9 @@ enum AppTheme {
     static let defaultCustomAccent = "#7D73FF"
 
     static func accent(raw: String, customHex: String) -> Color {
+        if raw == Holiday.accentID {
+            return Holiday.red
+        }
         if raw == customAccentID {
             return Color(hex: customHex) ?? AccentChoice.yoru.color
         }

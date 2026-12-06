@@ -100,6 +100,49 @@ impl TwoPages {
     }
 }
 
+// how the library shows the series
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LibraryView {
+    #[default]
+    Grid,
+    List,
+}
+
+// library filters, a series has to match every one that is on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LibraryFilter {
+    Unread,
+    Started,
+    NotStarted,
+    Completed,
+    Downloaded,
+}
+
+impl LibraryFilter {
+    pub const ALL: [LibraryFilter; 5] =
+        [LibraryFilter::Unread, LibraryFilter::Started, LibraryFilter::NotStarted, LibraryFilter::Completed, LibraryFilter::Downloaded];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            LibraryFilter::Unread => t("Unread chapters"),
+            LibraryFilter::Started => t("Started"),
+            LibraryFilter::NotStarted => t("Not started"),
+            LibraryFilter::Completed => t("Completed series"),
+            LibraryFilter::Downloaded => t("Downloaded"),
+        }
+    }
+}
+
+// a saved set of filters with a name, picked with one click
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FilterGroup {
+    pub name: String,
+    pub filters: Vec<LibraryFilter>,
+    // empty means every category
+    #[serde(default)]
+    pub category: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReaderBackground {
     Black,
@@ -156,9 +199,40 @@ pub struct Settings {
     pub reader_width: f32,
     pub page_animation: bool,
     pub reader_progress_bar: bool,
+    // paged mode: cut plain white or black borders off the pages
+    pub crop_borders: bool,
+    // paged mode with one page: a two-page drawing is shown one half at a time
+    pub split_wide: bool,
+    // the right half first in left-to-right mode, the left half first in right-to-left mode
+    pub split_reverse: bool,
+    // vertical mode auto scroll, pixels per second
+    pub auto_scroll_speed: f32,
+    // pages loaded ahead of the current one
+    pub preload_pages: u32,
+    pub double_click_zoom: bool,
+    // scrolling or turning the page hides the reader controls
+    pub hide_controls_on_scroll: bool,
+    pub library_view: LibraryView,
+    // 0 lets the window width decide
+    pub library_columns: u32,
+    pub library_filters: Vec<LibraryFilter>,
+    pub filter_groups: Vec<FilterGroup>,
+    // the last check of the library for new chapters, unix seconds
+    pub feed_checked_at: i64,
     pub app_lock: bool,
     pub categories: Vec<String>,
+    // the christmas look, see holiday.rs
+    pub holiday_theme: bool,
+    pub holiday_icon: bool,
+    // the season the look was last turned on for, so turning it off sticks
+    pub holiday_season: String,
+    // the accent in use before the theme switched to red
+    pub holiday_previous_accent: String,
+    // category name -> "icon|color" from ui::categories
+    pub category_icons: HashMap<String, String>,
     pub last_seen_version: String,
+    // the tour of the basics was shown
+    pub tour_seen: bool,
     // "system" or a language code from i18n::LANGUAGES
     pub language: String,
     pub anilist_user: Option<crate::anilist::User>,
@@ -196,9 +270,27 @@ impl Default for Settings {
             reader_width: 980.0,
             page_animation: true,
             reader_progress_bar: true,
+            crop_borders: false,
+            split_wide: false,
+            split_reverse: false,
+            auto_scroll_speed: 90.0,
+            preload_pages: 5,
+            double_click_zoom: true,
+            hide_controls_on_scroll: true,
+            library_view: LibraryView::Grid,
+            library_columns: 0,
+            library_filters: Vec::new(),
+            filter_groups: Vec::new(),
+            feed_checked_at: 0,
             app_lock: false,
             categories: Vec::new(),
+            holiday_theme: false,
+            holiday_icon: false,
+            holiday_season: String::new(),
+            holiday_previous_accent: String::new(),
+            category_icons: HashMap::new(),
             last_seen_version: String::new(),
+            tour_seen: false,
             language: "system".to_string(),
             anilist_user: None,
             anilist_last_sync: 0,
@@ -371,6 +463,88 @@ impl Store {
         }
     }
 
+    // a series opened from a different source than it was read in before (for example the old
+    // built-in weebcentral) has another id and starts empty. this brings the earlier reading over,
+    // matched by title and chapter number. returns true when something was brought over.
+    pub fn adopt_earlier(&mut self, manga_id: &str, title: &str, chapters: &[Chapter]) -> bool {
+        use crate::anilist::{chapter_number, normalize};
+        if chapters.is_empty() || self.progress.values().any(|p| p.manga_id == manga_id) {
+            return false;
+        }
+        let wanted = normalize(title);
+        if wanted.is_empty() {
+            return false;
+        }
+        let Some(old) = self
+            .manga
+            .values()
+            .filter(|m| m.manga_id != manga_id && (m.has_history || m.in_library) && normalize(&m.title) == wanted)
+            .max_by_key(|m| m.last_read_at)
+            .cloned()
+        else {
+            return false;
+        };
+        // newest first, so a number shared by a .5 chapter keeps the main one
+        let mut by_number: HashMap<i64, &Chapter> = HashMap::new();
+        for chapter in chapters.iter().rev() {
+            if let Some(number) = chapter_number(&chapter.name) {
+                by_number.insert(number, chapter);
+            }
+        }
+        let earlier: Vec<ChapterProgress> = self.progress.values().filter(|p| p.manga_id == old.manga_id).cloned().collect();
+        for item in &earlier {
+            let Some(chapter) = chapter_number(&item.chapter_name).and_then(|n| by_number.get(&n)) else { continue };
+            self.progress.entry(chapter.id.clone()).or_insert_with(|| ChapterProgress {
+                chapter_id: chapter.id.clone(),
+                manga_id: manga_id.to_string(),
+                chapter_name: chapter.name.clone(),
+                page: item.page,
+                page_count: item.page_count,
+                completed: item.completed,
+                updated_at: item.updated_at,
+            });
+        }
+        let last = chapter_number(&old.last_chapter_name).and_then(|n| by_number.get(&n)).map(|c| (*c).clone());
+
+        let entry = self.upsert(manga_id, title);
+        let mut took_history = false;
+        if old.has_history && !entry.has_history {
+            if let Some(chapter) = last {
+                entry.has_history = true;
+                entry.last_read_at = old.last_read_at;
+                entry.last_chapter_id = chapter.id;
+                entry.last_chapter_name = chapter.name;
+                entry.last_page = old.last_page;
+                entry.last_page_count = old.last_page_count;
+                took_history = true;
+            }
+        }
+        let took_library = old.in_library && !entry.in_library;
+        if took_library {
+            entry.in_library = true;
+            entry.date_added = old.date_added;
+            entry.category = old.category.clone();
+        }
+        if entry.author.is_empty() {
+            entry.author = old.author.clone();
+        }
+        if entry.anilist_id.is_none() {
+            entry.anilist_id = old.anilist_id;
+        }
+        // the old entry would show up twice otherwise, its chapter progress stays as it was
+        if let Some(previous) = self.manga.get_mut(&old.manga_id) {
+            if took_history {
+                previous.has_history = false;
+            }
+            if took_library {
+                previous.in_library = false;
+            }
+        }
+        self.dirty_data = true;
+        self.sync_changed.insert(manga_id.to_string());
+        took_history || took_library || !earlier.is_empty()
+    }
+
     pub fn set_read(&mut self, manga_id: &str, chapter: &Chapter, read: bool) {
         if read {
             let item = self.progress.entry(chapter.id.clone()).or_insert_with(|| ChapterProgress {
@@ -403,6 +577,8 @@ impl Store {
         self.manga
             .values()
             .filter(|m| only.is_none_or(|ids| ids.contains(&m.manga_id)))
+            // imported files aren't a site series anilist could be matched with
+            .filter(|m| crate::source::is_web(&m.manga_id))
             .map(|m| crate::anilist::Local {
                 manga_id: m.manga_id.clone(),
                 title: m.title.clone(),
@@ -571,6 +747,34 @@ pub mod catalog {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn earlier_reading_is_brought_over() {
+        let mut store = Store::empty();
+        let chapter = |id: &str, name: &str| Chapter { id: id.to_string(), name: name.to_string(), date: None };
+        // read in the old built-in source: 17 and 18 done, halfway through 19, in the library
+        store.toggle_library("01OLDSERIES", "One-Punch Man", "", "", "");
+        for n in [17, 18] {
+            store.set_read("01OLDSERIES", &chapter(&format!("old{n}"), &format!("Chapter {n}")), true);
+        }
+        store.record_progress("01OLDSERIES", "One-Punch Man", &chapter("old19", "Chapter 19"), 7, 20, false);
+
+        let fresh = vec![chapter("ext-a-c20", "Chapter 20"), chapter("ext-a-c19", "Chapter 19"), chapter("ext-a-c18", "Chapter 18"), chapter("ext-a-c17", "Chapter 17")];
+        assert!(store.adopt_earlier("ext-a-mnew", "One Punch-Man", &fresh));
+        assert!(store.progress["ext-a-c18"].completed);
+        assert!(store.progress["ext-a-c17"].completed);
+        assert_eq!(store.progress["ext-a-c19"].page, 7);
+        assert!(!store.progress["ext-a-c19"].completed);
+        assert!(!store.progress.contains_key("ext-a-c20"));
+        let new = store.saved("ext-a-mnew").unwrap();
+        assert!(new.in_library && new.has_history);
+        assert_eq!(new.last_chapter_id, "ext-a-c19");
+        assert_eq!(new.last_page, 7);
+        let old = store.saved("01OLDSERIES").unwrap();
+        assert!(!old.in_library && !old.has_history);
+        // only once
+        assert!(!store.adopt_earlier("ext-a-mnew", "One Punch-Man", &fresh));
+    }
     use super::*;
 
     fn chapter(id: &str, name: &str) -> Chapter {

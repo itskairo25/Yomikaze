@@ -1,288 +1,169 @@
 import SwiftUI
 
-enum BrowseFeed: String, CaseIterable, Identifiable {
-    case hot
-    case latest
-    case popular
-    case newest
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .hot: return tr("Hot")
-        case .latest: return tr("Latest")
-        case .popular: return tr("Popular")
-        case .newest: return tr("New")
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .hot: return "flame.fill"
-        case .latest: return "clock.fill"
-        case .popular: return "star.fill"
-        case .newest: return "sparkles"
-        }
-    }
-
-    var rankedTitle: String {
-        switch self {
-        case .hot: return tr("Trending now")
-        case .latest: return tr("Fresh chapters")
-        case .popular: return tr("All-time top")
-        case .newest: return tr("Just added")
-        }
-    }
-
-    var heroCaption: String {
-        switch self {
-        case .hot: return tr("HOT RIGHT NOW")
-        case .latest: return tr("JUST UPDATED")
-        case .popular: return tr("MOST POPULAR")
-        case .newest: return tr("NEW ARRIVAL")
-        }
-    }
-}
-
-// kept per feed so switching back is instant
-struct FeedState {
-    var items: [MangaSummary] = []
-    var hasMore = false
-    var nextPage = 1
-    var isLoading = false
-    var hasLoaded = false
-    var error: String?
-}
-
+// browse lists the sources you installed from source lists and your own servers.
+// nothing is built in: with no source yet it points to where sources are added.
 struct BrowseView: View {
     @Environment(AppRouter.self) private var router
-    @AppStorage(SettingsKey.showAdult) private var showAdult = false
-
-    @State private var feed: BrowseFeed = .hot
     @Namespace private var zoomNamespace
-    @State private var states: [BrowseFeed: FeedState] = [:]
-
-    private let network = NetworkMonitor.shared
-    private let columns = [GridItem(.adaptive(minimum: 100, maximum: 170), spacing: 14, alignment: .top)]
-
-    private var current: FeedState {
-        states[feed] ?? FeedState()
-    }
+    @State private var sources = SourceManager.installed
+    @State private var servers = OPDS.servers
+    @State private var managing = false
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 18) {
-                feedPicker
-
-                feedContent
+        Group {
+            if sources.isEmpty && servers.isEmpty {
+                NoSourcesView()
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 26) {
+                        if !sources.isEmpty {
+                            VStack(alignment: .leading, spacing: 12) {
+                                sectionTitle(tr("Your sources"), icon: "puzzlepiece.extension.fill")
+                                ForEach(sources) { source in
+                                    NavigationLink(value: SourceRoute(sourceID: source.id)) {
+                                        sourceCard(source)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .matchedTransitionSource(id: SourceRoute(sourceID: source.id), in: zoomNamespace)
+                                }
+                            }
+                        }
+                        if !servers.isEmpty {
+                            VStack(alignment: .leading, spacing: 12) {
+                                sectionTitle(tr("Your own servers"), icon: "server.rack")
+                                ForEach(servers) { server in
+                                    if let route = OPDSRoute.root(server) {
+                                        NavigationLink(value: route) {
+                                            card(title: server.name, subtitle: server.host) {
+                                                Image(systemName: "server.rack")
+                                                    .font(.title2)
+                                                    .foregroundStyle(.tint)
+                                                    .frame(width: 52, height: 52)
+                                                    .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                        .matchedTransitionSource(id: route, in: zoomNamespace)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
+                }
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 8)
-            .padding(.bottom, 24)
         }
         .background {
             AmbientBackground()
         }
         .navigationTitle(tr("Browse"))
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    managing = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .accessibilityLabel(tr("Manage sources"))
+                .tourAnchor("sources-button")
+            }
+            ProfileToolbarItem()
+        }
+        .sheet(isPresented: $managing, onDismiss: refresh) {
+            NavigationStack {
+                SourceListsView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(tr("Done")) {
+                                managing = false
+                            }
+                        }
+                    }
+            }
+        }
         .navigationDestination(for: MangaSummary.self) { manga in
             MangaDetailView(manga: manga)
                 .navigationTransition(.zoom(sourceID: manga.id, in: zoomNamespace))
         }
+        .navigationDestination(for: OPDSRoute.self) { route in
+            OPDSCatalogView(route: route)
+                .navigationTransition(.zoom(sourceID: route, in: zoomNamespace))
+        }
+        .navigationDestination(for: SourceRoute.self) { route in
+            SourceCatalogView(route: route)
+                .navigationTransition(.zoom(sourceID: route, in: zoomNamespace))
+        }
         .environment(\.zoomNamespace, zoomNamespace)
-        .task(id: feed) {
-            if !current.hasLoaded {
-                await load(feed, reset: true)
-            }
+        .onAppear(perform: refresh)
+        .onReceive(NotificationCenter.default.publisher(for: SourceManager.changed)) { _ in
+            refresh()
         }
-        .refreshable {
-            await load(feed, reset: true)
-        }
-        .onChange(of: showAdult) { _, _ in
-            states = [:]
-            Task { await load(feed, reset: true) }
-        }
-        .onChange(of: network.isOnline) { _, online in
-            if online && current.items.isEmpty {
-                Task { await load(feed, reset: true) }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            let current = OPDS.servers
+            if current != servers {
+                servers = current
             }
         }
     }
 
-    private var feedPicker: some View {
+    private func refresh() {
+        sources = SourceManager.installed
+        servers = OPDS.servers
+    }
+
+    private func sectionTitle(_ text: String, icon: String) -> some View {
+        Label(text, systemImage: icon)
+            .font(.title3.weight(.bold))
+            .labelStyle(SectionLabelStyle())
+    }
+
+    private func sourceCard(_ source: InstalledSource) -> some View {
+        let languages = source.languages.prefix(4).map { $0.uppercased() }.joined(separator: " · ")
+        return card(title: source.name, subtitle: languages.isEmpty ? "v\(source.version)" : "\(languages)  ·  v\(source.version)") {
+            SourceIcon(installedID: source.id, size: 52)
+                .shadow(color: .black.opacity(0.25), radius: 6, y: 3)
+        }
+    }
+
+    private func card<Icon: View>(title: String, subtitle: String, @ViewBuilder icon: () -> Icon) -> some View {
+        HStack(spacing: 14) {
+            icon()
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.bold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+}
+
+// the section icon in the accent color, a little apart from the title
+struct SectionLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 8) {
-            ForEach(BrowseFeed.allCases) { option in
-                let selected = option == feed
-                Button {
-                    withAnimation(.snappy(duration: 0.25)) {
-                        feed = option
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: option.icon)
-                            .font(.caption)
-                        Text(option.title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.quaternary), in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var feedContent: some View {
-        let state = current
-
-        if !state.items.isEmpty {
-            let ranked = Array(state.items.dropFirst().prefix(6))
-            let rest = Array(state.items.dropFirst(1 + ranked.count))
-
-            if let featured = state.items.first {
-                NavigationLink(value: featured) {
-                    HeroCard(manga: featured, caption: feed.heroCaption)
-                }
-                .buttonStyle(.plain)
-            }
-
-            // places 2 to 7 as a ranked strip
-            if !ranked.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(feed.rankedTitle)
-                        .font(.title3.weight(.bold))
-                    ScrollView(.horizontal) {
-                        HStack(alignment: .top, spacing: 16) {
-                            ForEach(Array(ranked.enumerated()), id: \.element.id) { index, manga in
-                                NavigationLink(value: manga) {
-                                    RankedCard(manga: manga, rank: index + 2)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .scrollIndicators(.hidden)
-                    .scrollClipDisabled()
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            if !rest.isEmpty {
-                Text(tr("More to read"))
-                    .font(.title3.weight(.bold))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            LazyVGrid(columns: columns, spacing: 18) {
-                ForEach(rest) { manga in
-                    NavigationLink(value: manga) {
-                        BrowseCard(manga: manga)
-                    }
-                    .buttonStyle(.plain)
-                    .onAppear {
-                        if manga.id == state.items.last?.id {
-                            Task { await load(feed, reset: false) }
-                        }
-                    }
-                }
-            }
-
-            if state.isLoading {
-                ProgressView()
-                    .padding(.vertical, 12)
-            }
-        } else if !network.isOnline {
-            ContentUnavailableView {
-                Label(tr("You're offline"), systemImage: "wifi.slash")
-            } description: {
-                Text(tr("Browsing needs a connection. Your downloaded chapters are in the Library."))
-            } actions: {
-                Button(tr("Open Library")) {
-                    router.selectedTab = .library
-                }
-                .buttonStyle(.glassProminent)
-            }
-            .padding(.top, 40)
-        } else if let error = state.error {
-            ErrorStateView(message: error) {
-                Task { await load(feed, reset: true) }
-            }
-            .padding(.top, 40)
-        } else if state.hasLoaded {
-            ContentUnavailableView(tr("Nothing here yet"), systemImage: "tray")
-                .padding(.top, 40)
-        } else {
-            ProgressView()
-                .controlSize(.large)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 140)
-        }
-    }
-
-    private func load(_ target: BrowseFeed, reset: Bool) async {
-        guard network.isOnline else {
-            return
-        }
-        var state = states[target] ?? FeedState()
-        if state.isLoading {
-            return
-        }
-        if reset {
-            state.nextPage = 1
-        } else if !state.hasMore {
-            return
-        }
-        state.isLoading = true
-        state.error = nil
-        states[target] = state
-
-        let page = state.nextPage
-        let includeAdult = showAdult
-        let offset = (page - 1) * WeebCentral.pageSize
-
-        do {
-            let result: ResultPage
-            switch target {
-            case .hot:
-                result = ResultPage(items: try await WeebCentral.shared.hotUpdates(), hasMore: false)
-            case .latest:
-                result = try await WeebCentral.shared.latestUpdates(page: page)
-            case .popular:
-                result = try await WeebCentral.shared.search(text: "", sort: .popularity, offset: offset, includeAdult: includeAdult)
-            case .newest:
-                result = try await WeebCentral.shared.search(text: "", sort: .recentlyAdded, offset: offset, includeAdult: includeAdult)
-            }
-
-            var updated = states[target] ?? FeedState()
-            if reset {
-                updated.items = result.items
-            } else {
-                let known = Set(updated.items.map { $0.id })
-                updated.items.append(contentsOf: result.items.filter { !known.contains($0.id) })
-            }
-            updated.hasMore = result.hasMore && !result.items.isEmpty
-            updated.nextPage = page + 1
-            updated.hasLoaded = true
-            updated.isLoading = false
-            updated.error = nil
-            states[target] = updated
-        } catch {
-            var updated = states[target] ?? FeedState()
-            updated.isLoading = false
-            if !Task.isCancelled {
-                updated.hasLoaded = true
-                updated.error = error.localizedDescription
-            }
-            states[target] = updated
+            configuration.icon
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.tint)
+            configuration.title
         }
     }
 }
+
 
 struct RankedCard: View {
     let manga: MangaSummary

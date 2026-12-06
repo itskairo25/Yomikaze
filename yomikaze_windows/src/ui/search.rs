@@ -1,16 +1,17 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CornerRadius, Rect, RichText, Sense, Ui, vec2};
 use crate::icons as icon;
 use poll_promise::Promise;
 
-use super::{grid, page, widgets};
-use crate::app::{Shared, spawn};
+use super::{page, widgets};
+use crate::app::{Route, Shared, spawn};
+use crate::ext::{self, Installed};
 use crate::model::{MangaSummary, ResultPage};
 use crate::net;
-use crate::source::{self, SearchSort};
 use crate::theme::{self, Palette};
-use crate::i18n::{t, tf};
+use crate::i18n::t;
 
 const GENRES: [(&str, &str); 22] = [
     ("Action", icon::FIRE),
@@ -37,33 +38,61 @@ const GENRES: [(&str, &str); 22] = [
     ("Tragedy", icon::CLOUD_RAIN),
 ];
 
-pub struct SearchState {
-    query: String,
-    tag: Option<String>,
-    sort: SearchSort,
-    results: Vec<MangaSummary>,
-    has_more: bool,
+// search looks through every installed source at once, results grouped by source
+struct Group {
+    source: Installed,
+    items: Vec<MangaSummary>,
     error: Option<String>,
+    request: Option<Promise<Result<ResultPage, String>>>,
+}
+
+// the rows and genres of one source, shown while nothing is typed
+#[derive(Default)]
+struct Discover {
+    source: String,
+    chosen: Option<String>,
+    shelves: Vec<ext::discover::Shelf>,
+    genres: Vec<ext::discover::Genre>,
+    rows: HashMap<ext::discover::Pick, Result<Vec<MangaSummary>, String>>,
+    requests: HashMap<ext::discover::Pick, Promise<Result<ResultPage, String>>>,
+}
+
+impl Discover {
+    fn update(&mut self, ui: &Ui, sources: &[Installed]) {
+        let Some(source) = sources.iter().find(|s| Some(&s.id) == self.chosen.as_ref()).or(sources.first()) else { return };
+        if self.source != source.id {
+            *self = Discover { chosen: self.chosen.clone(), source: source.id.clone(), ..Default::default() };
+            self.shelves = ext::discover::shelves(source);
+            self.genres = ext::discover::genres(source);
+        }
+        for (pick, request) in &self.requests {
+            if let Some(result) = request.ready() {
+                self.rows.insert(pick.clone(), result.clone().map(|page| page.items));
+            }
+        }
+        self.requests.retain(|pick, _| !self.rows.contains_key(pick));
+        if !net::is_online() {
+            return;
+        }
+        for shelf in &self.shelves {
+            if !self.rows.contains_key(&shelf.pick) && !self.requests.contains_key(&shelf.pick) {
+                let id = source.id.clone();
+                let pick = shelf.pick.clone();
+                self.requests.insert(shelf.pick.clone(), spawn(ui.ctx(), move || ext::browse(&id, &pick, 1)));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SearchState {
+    discover: Discover,
+    query: String,
+    // what the groups were searched for
     key: String,
     // for the typing pause before searching
     changed_at: Option<Instant>,
-    request: Option<(String, bool, Promise<source::Result<ResultPage>>)>,
-}
-
-impl Default for SearchState {
-    fn default() -> Self {
-        Self {
-            query: String::new(),
-            tag: None,
-            sort: SearchSort::BestMatch,
-            results: Vec::new(),
-            has_more: false,
-            error: None,
-            key: String::new(),
-            changed_at: None,
-            request: None,
-        }
-    }
+    groups: Vec<Group>,
 }
 
 impl SearchState {
@@ -71,103 +100,72 @@ impl SearchState {
         self.query.trim().to_string()
     }
 
-    fn active(&self) -> bool {
-        !self.trimmed().is_empty() || self.tag.is_some()
+    fn wanted_key(&self, sources: &[Installed]) -> String {
+        let ids: Vec<&str> = sources.iter().map(|s| s.id.as_str()).collect();
+        format!("{}|{}", self.trimmed(), ids.join(","))
     }
 
-    fn effective_sort(&self) -> SearchSort {
-        if self.trimmed().is_empty() && self.sort == SearchSort::BestMatch { SearchSort::Popularity } else { self.sort }
-    }
-
-    fn wanted_key(&self, adult: bool) -> String {
-        format!("{}|{}|{}|{adult}", self.trimmed(), self.tag.clone().unwrap_or_default(), self.sort.label())
-    }
-
-    fn start(&mut self, ui: &Ui, adult: bool, more: bool) {
-        let key = self.wanted_key(adult);
+    fn start(&mut self, ui: &Ui, sources: &[Installed]) {
+        self.key = self.wanted_key(sources);
         let text = self.trimmed();
-        let tag = self.tag.clone();
-        let sort = self.effective_sort();
-        let offset = if more { self.results.len() } else { 0 };
-        let promise = spawn(ui.ctx(), move || source::search(&text, sort, tag.as_deref(), offset, adult));
-        self.request = Some((key, more, promise));
+        self.groups = sources
+            .iter()
+            .map(|source| {
+                let id = source.id.clone();
+                let text = text.clone();
+                Group {
+                    source: source.clone(),
+                    items: Vec::new(),
+                    error: None,
+                    request: Some(spawn(ui.ctx(), move || ext::search(&id, Some(&text), 1))),
+                }
+            })
+            .collect();
     }
 
     fn poll(&mut self) {
-        let Some((key, more, promise)) = &self.request else { return };
-        let Some(result) = promise.ready() else { return };
-        match result {
-            Ok(page) => {
-                if *more {
-                    for item in &page.items {
-                        if !self.results.iter().any(|m| m.id == item.id) {
-                            self.results.push(item.clone());
-                        }
-                    }
-                } else {
-                    self.results = page.items.clone();
-                }
-                self.has_more = page.has_more && !page.items.is_empty();
-                self.error = None;
+        for group in &mut self.groups {
+            let Some(result) = group.request.as_ref().and_then(|p| p.ready()).cloned() else { continue };
+            match result {
+                Ok(page) => group.items = page.items,
+                Err(error) => group.error = Some(error),
             }
-            Err(error) => {
-                if !*more {
-                    self.results.clear();
-                }
-                self.has_more = false;
-                self.error = Some(error.clone());
-            }
+            group.request = None;
         }
-        self.key = key.clone();
-        self.request = None;
     }
 }
 
 pub fn show(ui: &mut Ui, state: &mut SearchState, shared: &mut Shared) {
     let palette = Palette::of(ui.ctx());
-    let adult = shared.store.settings.show_adult;
     if let Some(text) = shared.router.search_text.take() {
         state.query = text;
     }
+    let sources = ext::installed();
     state.poll();
 
-    let wanted = state.wanted_key(adult);
-    if state.active() && net::is_online() && wanted != state.key && state.request.as_ref().map(|r| r.0 != wanted).unwrap_or(true) {
-        let waited = state.changed_at.map(|t| t.elapsed() >= Duration::from_millis(350)).unwrap_or(true);
+    if !state.trimmed().is_empty() && net::is_online() && state.key != state.wanted_key(&sources) {
+        let waited = state.changed_at.map(|t| t.elapsed() >= Duration::from_millis(500)).unwrap_or(true);
         if waited {
-            state.start(ui, adult, false);
+            state.start(ui, &sources);
         } else {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
     }
 
     page(ui, "search", |ui| {
-        ui.horizontal(|ui| {
-            widgets::page_title(ui, t(state.tag.as_deref().unwrap_or("Search")));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if state.active() {
-                    ui.menu_button(RichText::new(format!("{}  {}", icon::SORT_ASCENDING, t(state.sort.label()))).size(14.5), |ui| {
-                        for option in SearchSort::ALL {
-                            if ui.selectable_label(state.sort == option, t(option.label())).clicked() {
-                                state.sort = option;
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-                if state.tag.is_some() && widgets::glass_button(ui, t("Clear genre"), Some(icon::X), None).clicked() {
-                    state.tag = None;
-                }
-            });
-        });
+        widgets::page_title(ui, t("Search"));
+        if sources.is_empty() {
+            super::browse::no_sources(ui, shared);
+            return;
+        }
 
         search_field(ui, state, shared, &palette);
         ui.add_space(18.0);
 
-        if state.active() {
-            results(ui, state, shared, adult);
+        if state.trimmed().is_empty() {
+            discover(ui, state, shared, &sources);
         } else {
-            discover(ui, state, shared, &palette);
+            results(ui, state, shared, &palette);
         }
     });
 }
@@ -212,49 +210,60 @@ fn search_field(ui: &mut Ui, state: &mut SearchState, shared: &mut Shared, palet
     }
 }
 
-fn results(ui: &mut Ui, state: &mut SearchState, shared: &mut Shared, adult: bool) {
+fn results(ui: &mut Ui, state: &mut SearchState, shared: &mut Shared, palette: &Palette) {
     if !net::is_online() {
         widgets::empty_state(ui, icon::WIFI_SLASH, t("You're offline"), t("Search needs a connection."));
         return;
     }
-    let loading_first = state.request.as_ref().map(|r| !r.1).unwrap_or(false);
-    if state.results.is_empty() {
-        if loading_first || state.key != state.wanted_key(adult) {
-            widgets::spinner(ui);
-        } else if let Some(error) = state.error.clone() {
-            if widgets::error_state(ui, &error) {
-                state.key.clear();
-            }
-        } else {
-            let what = if state.trimmed().is_empty() { state.tag.clone().unwrap_or_default() } else { state.trimmed() };
-            widgets::empty_state(ui, icon::MAGNIFYING_GLASS, &tf("No results for \"{what}\"", &[("what", &what)]), t("Check the spelling or try a new search."));
-        }
+    if state.groups.is_empty() {
+        widgets::spinner(ui);
         return;
     }
-
-    let items = state.results.clone();
-    let last = items.len() - 1;
-    let mut reached_end = false;
-    for (index, manga) in items.iter().enumerate() {
-        let response = widgets::manga_row(ui, &mut shared.images, manga, None);
-        if response.clicked() {
-            shared.store.remember_search(&state.query);
-            shared.router.open(manga);
+    // sources with results first
+    let mut order: Vec<usize> = (0..state.groups.len()).collect();
+    order.sort_by_key(|&i| state.groups[i].items.is_empty());
+    let query = state.trimmed();
+    for index in order {
+        let group = &state.groups[index];
+        ui.horizontal(|ui| {
+            super::sources::source_icon(ui, shared, super::sources::installed_icon(&group.source.id), 26.0);
+            ui.add_space(4.0);
+            ui.label(RichText::new(&group.source.name).font(theme::bold_font(17.0)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if group.request.is_some() {
+                    ui.spinner();
+                } else if !group.items.is_empty() && widgets::link_button(ui, t("See all")).clicked() {
+                    shared.store.remember_search(&state.query);
+                    shared.router.push(Route::Ext(super::sources::ExtRoute::search(&group.source.id, &query)));
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if let Some(error) = &group.error {
+            ui.label(RichText::new(error).size(13.0).color(palette.secondary));
+        } else if group.request.is_none() && group.items.is_empty() {
+            ui.label(RichText::new(t("No results")).size(13.0).color(palette.secondary));
+        } else if !group.items.is_empty() {
+            // as many as fit in one row
+            let gap = 16.0;
+            let fits = ((ui.available_width() + gap) / (140.0 + gap)).floor().clamp(1.0, group.items.len() as f32) as usize;
+            let width = ((ui.available_width() - gap * (fits as f32 - 1.0)) / fits as f32).min(170.0);
+            let items: Vec<MangaSummary> = group.items.iter().take(fits).cloned().collect();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for manga in &items {
+                    if widgets::manga_card(ui, &mut shared.images, manga, None, width).clicked() {
+                        shared.store.remember_search(&state.query);
+                        shared.router.open(manga);
+                    }
+                }
+            });
         }
-        if index == last && ui.is_rect_visible(response.rect) {
-            reached_end = true;
-        }
-        ui.add_space(4.0);
-    }
-    if reached_end && state.has_more && state.request.is_none() {
-        state.start(ui, adult, true);
-    }
-    if state.request.is_some() {
-        widgets::spinner(ui);
+        ui.add_space(22.0);
     }
 }
 
-fn discover(ui: &mut Ui, state: &mut SearchState, shared: &mut Shared, palette: &Palette) {
+fn discover(ui: &mut Ui, state: &mut SearchState, shared: &mut Shared, sources: &[Installed]) {
     if !net::is_online() {
         widgets::offline_banner(ui, t("You're offline. Search needs a connection."));
         ui.add_space(18.0);
@@ -282,16 +291,71 @@ fn discover(ui: &mut Ui, state: &mut SearchState, shared: &mut Shared, palette: 
         ui.add_space(24.0);
     }
 
-    ui.label(RichText::new(t("Genres")).font(theme::bold_font(20.0)));
-    ui.add_space(8.0);
-    grid(ui, GENRES.len(), 210.0, 14.0, |ui, index, width| {
-        let (name, glyph) = GENRES[index];
-        let hue = index as f32 / GENRES.len() as f32;
-        if genre_tile(ui, t(name), glyph, hue, width).clicked() {
-            state.tag = Some(name.to_string());
+    // which source the rows come from, when there are several
+    if sources.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            for source in sources {
+                let selected = source.id == state.discover.source;
+                if widgets::pill(ui, &source.name, Some(icon::PUZZLE_PIECE), selected, 0.0).clicked() {
+                    state.discover.chosen = Some(source.id.clone());
+                }
+            }
+        });
+        ui.add_space(20.0);
+    }
+    state.discover.update(ui, sources);
+    let source = state.discover.source.clone();
+    let shelves = state.discover.shelves.clone();
+    let shelf_title = |shelf: &ext::discover::Shelf| if shelf.translate { t(&shelf.title).to_string() } else { shelf.title.clone() };
+
+    // the first of the first row, big
+    if let Some(Ok(items)) = shelves.first().and_then(|s| state.discover.rows.get(&s.pick)) {
+        if let Some(first) = items.first().cloned() {
+            let caption = shelf_title(&shelves[0]).to_uppercase();
+            if super::shelves::hero(ui, shared, &first, &caption).clicked() {
+                shared.router.open(&first);
+            }
+            ui.add_space(26.0);
         }
-    });
-    let _ = palette;
+    }
+
+    for (index, shelf) in shelves.iter().enumerate() {
+        let row = state.discover.rows.get(&shelf.pick).cloned();
+        let items: Option<Vec<MangaSummary>> = match row {
+            Some(Ok(items)) => Some(items.into_iter().skip(if index == 0 { 1 } else { 0 }).collect()),
+            Some(Err(_)) => continue,
+            None => None,
+        };
+        if items.as_ref().is_some_and(|i| i.is_empty()) {
+            continue;
+        }
+        let title = shelf_title(shelf);
+        if super::shelves::heading(ui, super::shelves::glyph(shelf.icon), &title, items.is_some()) {
+            shared.router.push(Route::Ext(super::sources::ExtRoute::pick(&source, shelf.pick.clone(), &title)));
+        }
+        match items {
+            Some(items) => {
+                if let Some(manga) = super::shelves::row(ui, shared, &items) {
+                    shared.router.open(&manga);
+                }
+            }
+            None => super::shelves::placeholder_row(ui),
+        }
+        ui.add_space(24.0);
+    }
+
+    let genres = state.discover.genres.clone();
+    if !genres.is_empty() {
+        super::shelves::heading(ui, icon::SQUARES_FOUR, t("Genres"), false);
+        let count = genres.len();
+        super::grid(ui, count, 200.0, 12.0, |ui, index, width| {
+            let genre = &genres[index];
+            let glyph = GENRES.iter().find(|(name, _)| *name == genre.name).map(|(_, g)| *g).unwrap_or(icon::SPARKLE);
+            if genre_tile(ui, t(genre.name), glyph, index as f32 / count as f32, width).clicked() {
+                shared.router.push(Route::Ext(super::sources::ExtRoute::pick(&source, genre.pick.clone(), t(genre.name))));
+            }
+        });
+    }
 }
 
 fn genre_tile(ui: &mut Ui, name: &str, glyph: &str, hue: f32, width: f32) -> egui::Response {

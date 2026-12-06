@@ -15,8 +15,9 @@ enum BackupService {
     }
 
     static func makeBackup(context: ModelContext) -> BackupFile {
-        let saved = (try? context.fetch(FetchDescriptor<SavedManga>())) ?? []
-        let progress = (try? context.fetch(FetchDescriptor<ChapterProgress>())) ?? []
+        // imported series are files on this device, another device couldn't open them
+        let saved = ((try? context.fetch(FetchDescriptor<SavedManga>())) ?? []).filter { WeebCentral.isWeb($0.mangaID) }
+        let progress = ((try? context.fetch(FetchDescriptor<ChapterProgress>())) ?? []).filter { WeebCentral.isWeb($0.mangaID) }
         let defaults = UserDefaults.standard
 
         let manga: [BackupManga] = saved.map { item in
@@ -66,6 +67,8 @@ enum BackupService {
             manga: manga,
             progress: chapters,
             categories: lines(SettingsKey.libraryCategories),
+            categoryIcons: CategoryStyle.load(UserDefaults.standard.string(forKey: SettingsKey.libraryCategoryIcons) ?? "")
+                .mapValues(\.packed),
             recentSearches: lines(SettingsKey.recentSearches),
             settings: settings
         )
@@ -142,6 +145,13 @@ enum BackupService {
         }
         let defaults = UserDefaults.standard
         defaults.set(categories.joined(separator: "\n"), forKey: SettingsKey.libraryCategories)
+
+        // icons from the backup, without changing ones already picked here
+        var styles = CategoryStyle.load(defaults.string(forKey: SettingsKey.libraryCategoryIcons) ?? "")
+        for (name, packed) in file.categoryIcons where styles[name] == nil && categories.contains(name) {
+            styles[name] = CategoryStyle(packed: packed)
+        }
+        defaults.set(CategoryStyle.save(styles), forKey: SettingsKey.libraryCategoryIcons)
 
         var recent = lines(SettingsKey.recentSearches)
         for term in file.recentSearches where !recent.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) {

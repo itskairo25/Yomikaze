@@ -303,3 +303,28 @@ extension Int64 {
         ByteCountFormatter.string(fromByteCount: self, countStyle: .file)
     }
 }
+
+// a navigation link whose page grows out of the row that was tapped, instead of sliding in from the side
+struct ZoomLink<Destination: View, Label: View>: View {
+    @Namespace private var zoom
+    private let destination: Destination
+    private let label: Label
+
+    init(@ViewBuilder destination: () -> Destination, @ViewBuilder label: () -> Label) {
+        self.destination = destination()
+        self.label = label()
+    }
+
+    var body: some View {
+        NavigationLink {
+            destination
+                .navigationTransition(.zoom(sourceID: "link", in: zoom))
+        } label: {
+            label
+        }
+        .matchedTransitionSource(id: "link", in: zoom)
+    }
+}
+
+// a tab's page fades and rises in a little when the tab is picked.
+// only the page itself moves, the glass bars around it are left alone.

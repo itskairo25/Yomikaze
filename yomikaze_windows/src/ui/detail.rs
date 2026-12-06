@@ -29,6 +29,35 @@ pub struct DetailState {
     confirm_download: Option<Vec<Chapter>>,
     confirm_delete: bool,
     share: sharecard::ShareState,
+    // looking the series up in another installed source: (source id, name, search)
+    switching: Option<(String, String, Promise<Switched>)>,
+}
+
+// the same series in another source, with its chapters; None when it wasn't found there
+type Switched = Result<Option<(MangaSummary, Vec<Chapter>)>, String>;
+
+// where this series is read from, when it comes from a website
+fn source_name(manga_id: &str) -> Option<(Option<String>, String)> {
+    if crate::ext::is_ext(manga_id) {
+        let installed = crate::ext::source_of(manga_id)?;
+        return Some((Some(installed.id), installed.name));
+    }
+    source::is_web(manga_id).then(|| (None, "Weeb Central".to_string()))
+}
+
+// finds the series by its title in another source
+fn find_in(source_id: &str, title: &str) -> Switched {
+    let page = crate::ext::search(source_id, Some(title), 1)?;
+    let wanted = crate::anilist::normalize(title);
+    let found = page
+        .items
+        .iter()
+        .find(|m| crate::anilist::normalize(&m.title) == wanted)
+        .or_else(|| page.items.iter().find(|m| { let n = crate::anilist::normalize(&m.title); !wanted.is_empty() && (n.contains(&wanted) || wanted.contains(&n)) && !n.is_empty() }))
+        .cloned();
+    let Some(found) = found else { return Ok(None) };
+    let chapters = crate::ext::chapters(&found.id).unwrap_or_default();
+    Ok(Some((found, chapters)))
 }
 
 impl DetailState {
@@ -49,7 +78,60 @@ impl DetailState {
             confirm_download: None,
             confirm_delete: false,
             share: Default::default(),
+            switching: None,
         }
+    }
+
+    fn poll_switch(&mut self, shared: &mut Shared) {
+        let Some((source_id, name, promise)) = &self.switching else { return };
+        let Some(result) = promise.ready() else { return };
+        let (source_id, name) = (source_id.clone(), name.clone());
+        let result = result.clone();
+        self.switching = None;
+        match result {
+            Ok(Some((found, chapters))) => self.move_to(shared, found, chapters, &name),
+            Ok(None) => {
+                // not found by title, let the reader pick it in that source
+                shared.router.toast_warning(tf("Couldn't find it in {source}, pick it yourself", &[("source", &name)]));
+                shared.router.push(crate::app::Route::Ext(super::sources::ExtRoute::search(&source_id, &self.title())));
+            }
+            Err(error) => shared.router.toast_warning(error),
+        }
+    }
+
+    // opens the series from the other source, keeping its library place and read chapters
+    fn move_to(&mut self, shared: &mut Shared, found: MangaSummary, chapters: Vec<Chapter>, name: &str) {
+        let old = self.manga.id.clone();
+        let read: std::collections::HashSet<i64> = shared
+            .store
+            .progress
+            .values()
+            .filter(|p| p.manga_id == old && p.completed)
+            .filter_map(|p| crate::anilist::chapter_number(&p.chapter_name))
+            .collect();
+        for chapter in &chapters {
+            if crate::anilist::chapter_number(&chapter.name).is_some_and(|n| read.contains(&n)) {
+                shared.store.set_read(&found.id, chapter, true);
+            }
+        }
+        if !chapters.is_empty() {
+            catalog::save(&catalog::chapters_name(&found.id), &chapters);
+        }
+        if let Some(saved) = shared.store.saved(&old).cloned().filter(|s| s.in_library) {
+            let entry = shared.store.upsert(&found.id, &found.title);
+            entry.in_library = true;
+            entry.date_added = saved.date_added;
+            entry.category = saved.category.clone();
+            entry.author = saved.author.clone();
+            entry.status = saved.status.clone();
+            entry.kind = saved.kind.clone();
+            entry.anilist_id = saved.anilist_id;
+            shared.store.remove_from_library(&old);
+        }
+        shared.store.mark_dirty();
+        shared.router.pop();
+        shared.router.open(&found);
+        shared.router.toast(tf("Now reading from {source}", &[("source", &name)]));
     }
 
     fn title(&self) -> String {
@@ -93,6 +175,10 @@ impl DetailState {
                         self.chapters = list.clone();
                         catalog::save(&catalog::chapters_name(&id), list);
                         self.error = None;
+                        let title = detail.as_ref().ok().map(|d| d.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| self.title());
+                        if shared.store.adopt_earlier(&id, &title, list) {
+                            shared.router.toast(t("Your earlier reading of this series was brought over"));
+                        }
                         apply_anilist_progress(&id, list, shared);
                     }
                     Ok(_) => {}
@@ -166,6 +252,7 @@ pub fn show(ui: &mut Ui, state: &mut DetailState, shared: &mut Shared) {
         }
     }
     state.poll(ui, shared);
+    state.poll_switch(shared);
 
     // back with escape or the mouse back button
     if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_clicked(egui::PointerButton::Extra1)) {
@@ -180,13 +267,18 @@ pub fn show(ui: &mut Ui, state: &mut DetailState, shared: &mut Shared) {
         .filter(|p| p.manga_id == state.manga.id)
         .map(|p| (p.chapter_id.clone(), p.clone()))
         .collect();
-    let downloaded: std::collections::HashSet<String> = shared
-        .store
-        .downloads
-        .values()
-        .filter(|d| d.manga_id == state.manga.id)
-        .map(|d| d.chapter_id.clone())
-        .collect();
+    // imported chapters are on this pc already
+    let downloaded: std::collections::HashSet<String> = if crate::local::is_local(&state.manga.id) {
+        state.chapters.iter().map(|c| c.id.clone()).collect()
+    } else {
+        shared
+            .store
+            .downloads
+            .values()
+            .filter(|d| d.manga_id == state.manga.id)
+            .map(|d| d.chapter_id.clone())
+            .collect()
+    };
 
     // blurred cover and the anilist banner once loaded, filling the content area next to the sidebar
     let area = ui.clip_rect();
@@ -303,8 +395,10 @@ fn top_bar(ui: &mut Ui, state: &mut DetailState, shared: &mut Shared, palette: &
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let more = widgets::icon_button(ui, icon::DOTS_THREE, 40.0, None).on_hover_text(t("More"));
+            let local = crate::local::is_local(&state.manga.id);
             egui::Popup::menu(&more).show(|ui| {
                 ui.set_min_width(240.0);
+                if !local {
                 ui.label(RichText::new(t("Downloads")).size(12.0).color(palette.secondary));
                 if ui.button(format!("{}  {}", icon::DOWNLOAD_SIMPLE, t("Download all chapters"))).clicked() {
                     request_download(state, shared, false);
@@ -321,6 +415,7 @@ fn top_bar(ui: &mut Ui, state: &mut DetailState, shared: &mut Shared, palette: &
                     ui.close();
                 }
                 ui.separator();
+                }
                 ui.label(RichText::new(t("Reading")).size(12.0).color(palette.secondary));
                 if ui.button(format!("{}  {}", icon::CHECK_CIRCLE, t("Mark all as read"))).clicked() {
                     for chapter in state.chapters.clone() {
@@ -351,13 +446,15 @@ fn top_bar(ui: &mut Ui, state: &mut DetailState, shared: &mut Shared, palette: &
                     state.share.start(ui.ctx(), info);
                     ui.close();
                 }
-                if ui.button(format!("{}  {}", icon::LINK, t("Copy link"))).clicked() {
-                    ui.ctx().copy_text(source::series_url(&state.manga.id));
+                let page = source::web_page(&state.manga.id);
+                let web = page.is_some();
+                if web && ui.button(format!("{}  {}", icon::LINK, t("Copy link"))).clicked() {
+                    ui.ctx().copy_text(page.clone().unwrap_or_default());
                     shared.router.toast(t("Link copied"));
                     ui.close();
                 }
-                if ui.button(format!("{}  {}", icon::GLOBE, t("Open in browser"))).clicked() {
-                    let _ = open::that(source::series_url(&state.manga.id));
+                if web && ui.button(format!("{}  {}", icon::GLOBE, t("Open in browser"))).clicked() {
+                    let _ = open::that(page.clone().unwrap_or_default());
                     ui.close();
                 }
             });
@@ -365,7 +462,38 @@ fn top_bar(ui: &mut Ui, state: &mut DetailState, shared: &mut Shared, palette: &
             if widgets::icon_button(ui, icon::ARROWS_CLOCKWISE, 36.0, None).on_hover_text(t("Refresh")).clicked() {
                 state.loaded_once = false;
             }
+            source_picker(ui, state, palette);
         });
+    });
+}
+
+// which source the series is read from; with more than one installed you can switch
+fn source_picker(ui: &mut Ui, state: &mut DetailState, palette: &Palette) {
+    let Some((current, name)) = source_name(&state.manga.id) else { return };
+    if let Some((_, target, _)) = &state.switching {
+        ui.spinner();
+        ui.label(RichText::new(tf("Looking in {source}...", &[("source", target)])).size(13.0).color(palette.secondary));
+        return;
+    }
+    let others: Vec<crate::ext::Installed> = crate::ext::installed().into_iter().filter(|s| Some(&s.id) != current.as_ref()).collect();
+    let button = widgets::glass_button(ui, &name, Some(icon::PUZZLE_PIECE), None);
+    if others.is_empty() {
+        button.on_hover_text(t("Read from this source"));
+        return;
+    }
+    let button = button.on_hover_text(t("Choose the source to read from"));
+    egui::Popup::menu(&button).show(|ui| {
+        ui.set_min_width(240.0);
+        ui.label(RichText::new(t("Read from")).size(12.0).color(palette.secondary));
+        ui.label(RichText::new(format!("{}  {name}", icon::CHECK)).strong());
+        for source in &others {
+            if ui.button(format!("{}  {}", icon::PUZZLE_PIECE, source.name)).clicked() {
+                let id = source.id.clone();
+                let title = state.title();
+                state.switching = Some((source.id.clone(), source.name.clone(), spawn(ui.ctx(), move || find_in(&id, &title))));
+                ui.close();
+            }
+        }
     });
 }
 
@@ -491,7 +619,7 @@ fn progress_card(ui: &mut Ui, state: &mut DetailState, shared: &mut Shared, prog
                 let (title, authors, status, kind) = (state.title(), state.authors(), state.status(), state.kind());
                 shared.store.toggle_library(&state.manga.id, &title, &authors, &status, &kind);
             }
-            if widgets::icon_button(ui, icon::DOWNLOAD_SIMPLE, 44.0, None).on_hover_text(t("Download unread chapters")).clicked() {
+            if !crate::local::is_local(&state.manga.id) && widgets::icon_button(ui, icon::DOWNLOAD_SIMPLE, 44.0, None).on_hover_text(t("Download unread chapters")).clicked() {
                 request_download(state, shared, true);
             }
             let anilist_id = shared.store.saved(&state.manga.id).and_then(|m| m.anilist_id).or(state.detail.as_ref().and_then(|d| d.anilist_id));
@@ -708,7 +836,9 @@ fn chapter_row(
             shared.store.set_read(&state.manga.id, chapter, !is_read);
             ui.close();
         }
-        if is_downloaded {
+        if crate::local::is_local(&state.manga.id) {
+            // imported chapters have nothing to download or delete one by one
+        } else if is_downloaded {
             if ui.button(format!("{}  {}", icon::TRASH, t("Delete download"))).clicked() {
                 if let Some(item) = shared.store.downloads.remove(&chapter.id) {
                     shared.store.mark_dirty();

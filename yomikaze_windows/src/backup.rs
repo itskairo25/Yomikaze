@@ -23,6 +23,9 @@ pub struct BackupFile {
     pub progress: Vec<BackupProgress>,
     #[serde(default)]
     pub categories: Vec<String>,
+    // category name -> "icon|color"
+    #[serde(default)]
+    pub category_icons: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub recent_searches: Vec<String>,
     #[serde(default)]
@@ -116,9 +119,11 @@ pub fn export(store: &Store) -> BackupFile {
         app: "windows".to_string(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         exported_at: now(),
+        // imported files stay on this pc, a backup moves to other devices
         manga: store
             .manga
             .values()
+            .filter(|m| crate::source::is_web(&m.manga_id))
             .map(|m| BackupManga {
                 manga_id: m.manga_id.clone(),
                 title: m.title.clone(),
@@ -139,6 +144,7 @@ pub fn export(store: &Store) -> BackupFile {
         progress: store
             .progress
             .values()
+            .filter(|p| crate::source::is_web(&p.manga_id))
             .map(|p| BackupProgress {
                 chapter_id: p.chapter_id.clone(),
                 manga_id: p.manga_id.clone(),
@@ -150,6 +156,7 @@ pub fn export(store: &Store) -> BackupFile {
             })
             .collect(),
         categories: s.categories.clone(),
+        category_icons: s.category_icons.clone(),
         recent_searches: s.recent_searches.clone(),
         settings: Some(BackupSettings {
             accent: s.accent.clone(),
@@ -287,6 +294,12 @@ pub fn apply(store: &mut Store, file: &BackupFile, with_settings: bool) -> Summa
     for name in store.manga.values().map(|m| m.category.clone()).filter(|c| !c.is_empty()).collect::<Vec<_>>() {
         if !settings.categories.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
             settings.categories.push(name);
+        }
+    }
+    // icons from the backup, without changing ones already picked here
+    for (name, packed) in &file.category_icons {
+        if settings.categories.contains(name) && !settings.category_icons.contains_key(name) {
+            settings.category_icons.insert(name.clone(), packed.clone());
         }
     }
     for term in &file.recent_searches {

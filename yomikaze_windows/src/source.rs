@@ -16,6 +16,8 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac O
 
 pub type Result<T> = std::result::Result<T, String>;
 
+// the old built-in weebcentral browsing, kept for the smoke tests
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchSort {
     BestMatch,
@@ -26,6 +28,7 @@ pub enum SearchSort {
     Alphabet,
 }
 
+#[allow(dead_code)]
 impl SearchSort {
     pub const ALL: [SearchSort; 6] = [
         SearchSort::BestMatch,
@@ -49,10 +52,37 @@ impl SearchSort {
 }
 
 pub fn cover_url(manga_id: &str, small: bool) -> String {
+    if crate::local::is_local(manga_id) {
+        return crate::local::cover_url(manga_id);
+    }
+    if crate::opds::is_opds(manga_id) {
+        return crate::opds::cover_url(manga_id);
+    }
+    if crate::ext::is_ext(manga_id) {
+        return crate::ext::cover_url(manga_id);
+    }
     format!(
         "https://temp.compsci88.com/cover/{}/{manga_id}.webp",
         if small { "small" } else { "normal" }
     )
+}
+
+// weebcentral series, not imported files or your own servers
+pub fn is_web(manga_id: &str) -> bool {
+    !crate::local::is_local(manga_id) && !crate::opds::is_opds(manga_id) && !crate::ext::is_ext(manga_id)
+}
+
+// series that can get new chapters: weebcentral's and those of added sources
+pub fn has_updates(manga_id: &str) -> bool {
+    is_web(manga_id) || crate::ext::is_ext(manga_id)
+}
+
+// the series' own page on its website
+pub fn web_page(manga_id: &str) -> Option<String> {
+    if crate::ext::is_ext(manga_id) {
+        return crate::ext::series_url(manga_id);
+    }
+    is_web(manga_id).then(|| series_url(manga_id))
 }
 
 pub fn series_url(manga_id: &str) -> String {
@@ -85,6 +115,14 @@ fn fetch_html(url: &str) -> Result<String> {
     if net::offline_forced() {
         return Err("Offline mode is on.".to_string());
     }
+    let result = fetch_html_once(url);
+    if let Err(error) = &result {
+        crate::log::warn(format!("{url}: {error}"));
+    }
+    result
+}
+
+fn fetch_html_once(url: &str) -> Result<String> {
     let mut response = agent()
         .get(url)
         .header("Referer", &format!("{BASE}/"))
@@ -107,11 +145,18 @@ pub fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
     if net::offline_forced() {
         return Err("Offline mode is on.".to_string());
     }
+    // pages and covers of added sources are fetched the way their source asks
+    if let Some(result) = crate::ext::fetch_image(url) {
+        return result;
+    }
     let mut last_error = String::new();
     for attempt in 0..2 {
-        let result = agent()
-            .get(url)
-            .header("Referer", &format!("{BASE}/"))
+        let mut request = agent().get(url).header("Referer", &format!("{BASE}/"));
+        // pages and covers of your own servers need the sign in
+        if let Some(header) = crate::opds::authorization(url) {
+            request = request.header("Authorization", &header);
+        }
+        let result = request
             .call()
             .map_err(friendly)
             .and_then(|mut response| {
@@ -149,6 +194,7 @@ fn encode(value: &str) -> String {
     out
 }
 
+#[allow(dead_code)]
 pub fn search(text: &str, sort: SearchSort, tag: Option<&str>, offset: usize, include_adult: bool) -> Result<ResultPage> {
     let order = if sort == SearchSort::Alphabet { "Ascending" } else { "Descending" };
     let mut url = format!(
@@ -166,26 +212,55 @@ pub fn search(text: &str, sort: SearchSort, tag: Option<&str>, offset: usize, in
     Ok(ResultPage { items: parser::cards(&html), has_more })
 }
 
+#[allow(dead_code)]
 pub fn latest_updates(page: usize) -> Result<ResultPage> {
     let html = fetch_html(&format!("{BASE}/latest-updates/{page}"))?;
     let has_more = html.contains(&format!("latest-updates/{}", page + 1));
     Ok(ResultPage { items: parser::cards(&html), has_more })
 }
 
+#[allow(dead_code)]
 pub fn hot_updates() -> Result<Vec<MangaSummary>> {
     Ok(parser::cards(&fetch_html(&format!("{BASE}/hot-updates"))?))
 }
 
 pub fn detail(manga_id: &str) -> Result<MangaDetail> {
+    if crate::local::is_local(manga_id) {
+        return crate::local::detail(manga_id);
+    }
+    if crate::opds::is_opds(manga_id) {
+        return crate::opds::detail(manga_id);
+    }
+    if crate::ext::is_ext(manga_id) {
+        return crate::ext::detail(manga_id);
+    }
     let html = fetch_html(&series_url(manga_id))?;
     parser::detail(&html, manga_id).ok_or_else(|| "Couldn't understand the series page.".to_string())
 }
 
 pub fn chapters(manga_id: &str) -> Result<Vec<Chapter>> {
+    if crate::local::is_local(manga_id) {
+        return crate::local::chapters(manga_id);
+    }
+    if crate::opds::is_opds(manga_id) {
+        return crate::opds::chapters(manga_id);
+    }
+    if crate::ext::is_ext(manga_id) {
+        return crate::ext::chapters(manga_id);
+    }
     Ok(parser::chapters(&fetch_html(&format!("{BASE}/series/{manga_id}/full-chapter-list"))?))
 }
 
 pub fn pages(chapter_id: &str) -> Result<Vec<String>> {
+    if crate::local::is_local(chapter_id) {
+        return crate::local::pages(chapter_id);
+    }
+    if crate::opds::is_opds(chapter_id) {
+        return crate::opds::pages(chapter_id);
+    }
+    if crate::ext::is_ext(chapter_id) {
+        return crate::ext::pages(chapter_id);
+    }
     let html = fetch_html(&format!(
         "{BASE}/chapters/{chapter_id}/images?is_prev=False&current_page=1&reading_style=long_strip"
     ))?;

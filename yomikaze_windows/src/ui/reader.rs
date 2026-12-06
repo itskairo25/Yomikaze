@@ -1,6 +1,6 @@
 // full-window reader: vertical or paged (ltr / rtl), tap zones and keyboard shortcuts
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CornerRadius, Key, PointerButton, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -9,11 +9,11 @@ use poll_promise::Promise;
 
 use super::widgets;
 use crate::app::{ReaderRequest, Shared, spawn};
-use crate::images::{Kind, Loaded, State};
+use crate::images::{self, Half, Kind, Loaded, State};
 use crate::model::Chapter;
 use crate::net;
 use crate::source;
-use crate::store::{ReaderBackground, ReaderMode, TwoPages, catalog};
+use crate::store::{ReaderBackground, ReaderMode, Settings, TwoPages, catalog};
 use crate::theme::{self, Palette};
 use crate::i18n::{t, tf};
 
@@ -37,7 +37,14 @@ pub struct ReaderState {
     manga_title: String,
     chapters: Vec<Chapter>,
     chapter: Chapter,
+    // the chapter's pages as the site lists them
+    source: Vec<String>,
+    // what is drawn: the same pages, cropped or a wide page split in two halves
     pages: Vec<String>,
+    // for each drawn page the page of `source` it comes from, progress is saved in those
+    source_index: Vec<usize>,
+    // the settings `pages` was made with: crop, split
+    layout: (bool, bool),
     phase: Phase,
     // pages.len() is the end of chapter page
     position: usize,
@@ -69,7 +76,15 @@ pub struct ReaderState {
     prefetched: HashMap<String, Vec<String>>,
     prefetch: Option<(String, Promise<source::Result<Vec<String>>>)>,
     // chapters already asked for, so a failed fetch isn't repeated on every frame
-    prefetch_tried: std::collections::HashSet<String>,
+    prefetch_tried: HashSet<String>,
+    // pages the reader set to stand alone in two-page mode, by link
+    alone: HashSet<String>,
+    // vertical mode scrolls by itself
+    auto_scroll: bool,
+    // the page a right click was on, for its menu
+    menu_page: Option<usize>,
+    // where the pages were drawn this frame in paged mode
+    page_rects: Vec<(usize, Rect)>,
 }
 
 impl ReaderState {
@@ -84,7 +99,10 @@ impl ReaderState {
             manga_title: request.manga_title.clone(),
             chapters,
             chapter: request.chapter.clone(),
+            source: Vec::new(),
             pages: Vec::new(),
+            source_index: Vec::new(),
+            layout: (false, false),
             phase: Phase::Loading,
             position: 0,
             reached_end: false,
@@ -109,6 +127,10 @@ impl ReaderState {
             prefetched: HashMap::new(),
             prefetch: None,
             prefetch_tried: Default::default(),
+            alone: HashSet::new(),
+            auto_scroll: false,
+            menu_page: None,
+            page_rects: Vec::new(),
         };
         // developer switch for screenshots, e.g. YOMIKAZE_READER=chrome,chapters,settings
         if let Ok(open) = std::env::var("YOMIKAZE_READER") {
@@ -130,7 +152,11 @@ impl ReaderState {
 
     fn load(&mut self, ctx: &egui::Context, shared: &Shared) {
         self.phase = Phase::Loading;
+        self.source.clear();
         self.pages.clear();
+        self.source_index.clear();
+        self.auto_scroll = false;
+        self.spread = None;
         self.position = 0;
         self.reached_end = false;
         self.zoom = 1.0;
@@ -176,7 +202,9 @@ impl ReaderState {
         let Some(result) = promise.ready() else { return };
         match result {
             Ok(pages) if !pages.is_empty() => {
-                self.pages = pages.clone();
+                self.source = pages.clone();
+                let layout = layout_of(&shared.store.settings, self.double);
+                self.rebuild(layout);
                 let start = shared
                     .store
                     .progress
@@ -187,9 +215,13 @@ impl ReaderState {
                 self.position = start;
                 self.jump_to = Some(start);
                 self.phase = Phase::Loaded;
+                crate::log::info(format!("opened {} / {} ({} pages)", self.manga_id, self.chapter.id, self.source.len()));
             }
             Ok(_) => self.phase = Phase::Failed(t("This chapter has no pages.").to_string()),
-            Err(error) => self.phase = Phase::Failed(error.clone()),
+            Err(error) => {
+                crate::log::warn(format!("chapter {} failed: {error}", self.chapter.id));
+                self.phase = Phase::Failed(error.clone());
+            }
         }
         self.request = None;
     }
@@ -216,6 +248,43 @@ impl ReaderState {
         self.prefetch = Some((next.id, spawn(ctx, move || source::pages(&id))));
     }
 
+    // draws the pages again with new settings, staying on the same page
+    fn rebuild(&mut self, layout: (bool, bool)) {
+        let at_end = !self.pages.is_empty() && self.position >= self.pages.len();
+        let keep = self.source_index.get(self.position).copied().unwrap_or(self.position);
+        let (crop, _) = layout;
+        self.pages = self.source.iter().map(|url| images::variant(url, crop, None)).collect();
+        self.source_index = (0..self.source.len()).collect();
+        self.layout = layout;
+        self.spread = None;
+        self.position = if at_end { self.pages.len() } else { keep.min(self.pages.len().saturating_sub(1)) };
+    }
+
+    // a two-page drawing near the current page becomes its two halves, in reading order
+    fn split_wide_pages(&mut self, shared: &mut Shared, rtl: bool, reverse: bool) {
+        let end = (self.position + 3).min(self.pages.len());
+        for index in self.position.saturating_sub(1)..end {
+            if images::half_of(&self.pages[index]).is_some() {
+                continue;
+            }
+            let Some(aspect) = page_aspect(self, shared, index) else { continue };
+            if aspect <= 1.05 {
+                continue;
+            }
+            let url = self.pages[index].clone();
+            let crop = self.layout.0;
+            let left_first = !rtl ^ reverse;
+            let (first, second) = if left_first { (Half::Left, Half::Right) } else { (Half::Right, Half::Left) };
+            self.pages.splice(index..=index, [images::variant(&url, crop, Some(first)), images::variant(&url, crop, Some(second))]);
+            self.source_index.insert(index, self.source_index[index]);
+            if index < self.position {
+                self.position += 1;
+            }
+            // the indices moved, the next frame looks further
+            return;
+        }
+    }
+
     fn index(&self) -> Option<usize> {
         self.chapters.iter().position(|c| c.id == self.chapter.id)
     }
@@ -232,13 +301,14 @@ impl ReaderState {
         if !matches!(self.phase, Phase::Loaded) || self.pages.is_empty() {
             return;
         }
-        let page = self.position.min(self.pages.len() - 1);
+        let shown = self.position.min(self.pages.len() - 1);
+        let page = self.source_index.get(shown).copied().unwrap_or(shown).min(self.source.len().saturating_sub(1));
         let finished = self.reached_end || self.position + 1 >= self.pages.len();
         if self.last_saved == Some(self.position) && !finished {
             return;
         }
         self.last_saved = Some(self.position);
-        shared.store.record_progress(&self.manga_id, &self.manga_title, &self.chapter, page, self.pages.len(), finished);
+        shared.store.record_progress(&self.manga_id, &self.manga_title, &self.chapter, page, self.source.len(), finished);
     }
 
     fn go_to(&mut self, chapter: Chapter, ctx: &egui::Context, shared: &mut Shared) {
@@ -254,6 +324,20 @@ impl ReaderState {
 
     fn idle(&self) -> bool {
         self.last_motion.elapsed() > IDLE
+    }
+}
+
+// crop and split only apply to paged mode, and split only with one page on screen
+fn layout_of(settings: &Settings, double: bool) -> (bool, bool) {
+    let paged = settings.reader_mode != ReaderMode::Vertical;
+    (paged && settings.crop_borders, paged && settings.split_wide && !double)
+}
+
+fn wants_double(settings: &Settings, rect: Rect) -> bool {
+    match settings.two_pages {
+        TwoPages::On => true,
+        TwoPages::Off => false,
+        TwoPages::Auto => rect.width() >= 1000.0 && rect.width() > rect.height() * 1.2,
     }
 }
 
@@ -325,6 +409,24 @@ pub fn show(ui: &mut Ui, state: &mut ReaderState, shared: &mut Shared) -> bool {
     if paged && no_dialog && ctx.input(|i| i.key_pressed(Key::T)) {
         toggle_two_pages(state, shared);
     }
+    if paged && no_dialog && loaded && ctx.input(|i| i.key_pressed(Key::O)) {
+        shift_pairs(state);
+    }
+    if !paged && no_dialog && loaded && ctx.input(|i| i.key_pressed(Key::P)) {
+        state.auto_scroll = !state.auto_scroll;
+    }
+    if paged {
+        state.auto_scroll = false;
+    }
+    if loaded {
+        let layout = layout_of(&settings, paged && wants_double(&settings, rect));
+        if layout != state.layout {
+            state.rebuild(layout);
+            state.jump_to = (!paged).then_some(state.position);
+        }
+    }
+    let position_before = state.position;
+    let wheel_scrolled = ctx.input(|i| i.smooth_scroll_delta.y != 0.0 && !i.modifiers.ctrl);
     if keys.escape && no_dialog {
         if state.chapters_open {
             state.chapters_open = false;
@@ -402,8 +504,16 @@ pub fn show(ui: &mut Ui, state: &mut ReaderState, shared: &mut Shared) -> bool {
         ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha((255.0 * settings.reader_dim) as u8));
     }
 
+    // reading hides the controls again
+    if settings.hide_controls_on_scroll && state.show_chrome && no_dialog && !state.chapters_open {
+        let scrolled = !paged && wheel_scrolled && ui.rect_contains_pointer(rect);
+        if state.position != position_before || scrolled || (state.auto_scroll && !paged) {
+            state.show_chrome = false;
+        }
+    }
+
     if matches!(state.phase, Phase::Loaded) {
-        for url in state.pages.iter().skip(state.position + 1).take(5) {
+        for url in state.pages.iter().skip(state.position + 1).take(settings.preload_pages.clamp(1, 20) as usize) {
             shared.images.prefetch(url, Kind::Page);
         }
         state.prepare_next(&ctx, shared);
@@ -491,10 +601,15 @@ fn spread_to(end: usize, count: usize, wide: &impl Fn(usize) -> bool) -> Spread 
     }
 }
 
+// two neighbouring pages can share the screen when neither is wide
+fn fits(first: usize, second: usize, count: usize, wide: &impl Fn(usize) -> bool) -> bool {
+    second == first + 1 && second < count && !wide(first) && !wide(second)
+}
+
 // a spread stays as it was turned to, unless one of its pages turned out to be wide
 fn settle(spread: Spread, count: usize, wide: &impl Fn(usize) -> bool) -> Spread {
     match spread.second {
-        Some(second) if !pairs(spread.first, second, count, wide) => {
+        Some(second) if !fits(spread.first, second, count, wide) => {
             let keep = if spread.from_end { second } else { spread.first };
             Spread { first: keep, second: None, from_end: false }
         }
@@ -519,9 +634,44 @@ fn step(current: Option<Spread>, delta: i32, count: usize, wide: &impl Fn(usize)
     }
 }
 
-// a page is wide (a two-page drawing) once its shape is known
+// a page is wide (a two-page drawing) once its shape is known, or when the reader set it apart
 fn is_wide(state: &ReaderState, index: usize) -> bool {
-    state.pages.get(index).and_then(|url| state.aspects.get(url)).is_some_and(|aspect| *aspect > 1.05)
+    let Some(url) = state.pages.get(index) else { return false };
+    state.alone.contains(images::base_url(url)) || state.aspects.get(url).is_some_and(|aspect| *aspect > 1.05)
+}
+
+// the pairs went out of step with the book: the current pair falls apart, or the page on its
+// own pairs up with the next one. the pages after it follow from there.
+fn shift(spread: Spread, count: usize, wide: &impl Fn(usize) -> bool) -> Spread {
+    match spread.second {
+        Some(_) => Spread { first: spread.first, second: None, from_end: false },
+        None if fits(spread.first, spread.first + 1, count, wide) => Spread { first: spread.first, second: Some(spread.first + 1), from_end: false },
+        None => spread,
+    }
+}
+
+fn shift_pairs(state: &mut ReaderState) {
+    if !state.double || state.position >= state.pages.len() {
+        return;
+    }
+    let count = state.pages.len();
+    if let Some(spread) = state.spread {
+        let wide = |index: usize| is_wide(state, index);
+        let shifted = shift(spread, count, &wide);
+        state.spread = Some(shifted);
+    }
+}
+
+// a page set to stand alone in two-page mode, or paired again
+fn toggle_alone(state: &mut ReaderState, index: usize) {
+    let Some(url) = state.pages.get(index) else { return };
+    let base = images::base_url(url).to_string();
+    if !state.alone.remove(&base) {
+        state.alone.insert(base);
+    }
+    // the spread is made again around the page
+    state.spread = None;
+    state.position = index.min(state.pages.len().saturating_sub(1));
 }
 
 fn turn(state: &mut ReaderState, delta: i32) {
@@ -643,8 +793,16 @@ fn vertical_reader(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mu
             ui.scroll_with_delta(vec2(0.0, -hold * HOLD_SPEED * dt));
             ui.ctx().request_repaint();
         }
+        // auto scroll waits while a menu or the chapter list is open
+        if state.auto_scroll && !state.settings_open && !state.chapters_open && !egui::Popup::is_any_open(ui.ctx()) {
+            let dt = ui.input(|i| i.stable_dt).min(0.05);
+            ui.scroll_with_delta(vec2(0.0, -settings.auto_scroll_speed.clamp(10.0, 1000.0) * dt));
+            ui.ctx().request_repaint();
+        }
+        let pointer = ui.input(|i| i.pointer.hover_pos());
         let origin = ui.min_rect().min;
         let mut current = 0;
+        let mut pointed = None;
         for (index, url) in state.pages.iter().enumerate() {
             let top = tops[index];
             let height = heights[index];
@@ -655,6 +813,9 @@ fn vertical_reader(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mu
                 current = index;
             }
             let page_rect = Rect::from_min_size(pos2(left, origin.y + top), vec2(width, height));
+            if pointer.is_some_and(|p| page_rect.contains(p)) {
+                pointed = Some(index);
+            }
             match shared.images.get(url, Kind::Page) {
                 State::Ready(loaded) => {
                     state.aspects.insert(url.clone(), loaded.aspect());
@@ -683,10 +844,13 @@ fn vertical_reader(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mu
             }
             chapter_end(ui, end_rect, state, shared, keep_open);
         }
-        current
+        (current, pointed)
     });
     state.scroll_offset = output.state.offset.y;
-    let current = output.inner;
+    let (current, pointed) = output.inner;
+    if state.auto_scroll && state.position >= state.pages.len() {
+        state.auto_scroll = false;
+    }
     if current != state.position {
         state.position = current;
         state.turned_at = Some(Instant::now());
@@ -700,6 +864,12 @@ fn vertical_reader(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mu
                 handle_tap(state, pos.x, rect, settings.tap_zones, false, false);
             }
         }
+    }
+    if taps.secondary_clicked() {
+        state.menu_page = pointed;
+    }
+    if state.menu_page.is_some() {
+        taps.context_menu(|ui| page_menu(ui, state, shared));
     }
 }
 
@@ -756,11 +926,11 @@ fn draw_loaded(painter: &egui::Painter, loaded: &Loaded, page_rect: Rect, tint: 
 fn paged_reader(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mut Shared, rtl: bool, settings: &crate::store::Settings, keep_open: &mut bool) {
     let response = ui.interact(rect, ui.id().with(("paged", &state.chapter.id)), Sense::click_and_drag());
 
-    state.double = match settings.two_pages {
-        TwoPages::On => true,
-        TwoPages::Off => false,
-        TwoPages::Auto => rect.width() >= 1000.0 && rect.width() > rect.height() * 1.2,
-    };
+    state.double = wants_double(settings, rect);
+    state.page_rects.clear();
+    if state.layout.1 && state.position < state.pages.len() {
+        state.split_wide_pages(shared, rtl, settings.split_reverse);
+    }
     if state.double && state.position < state.pages.len() {
         // look at the pages around the current one so wide pages are known before they pair up
         let count = state.pages.len();
@@ -797,7 +967,7 @@ fn paged_reader(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mut S
                 state.pan -= anchor * (state.zoom / old - 1.0);
             }
         }
-        if response.double_clicked() {
+        if settings.double_click_zoom && response.double_clicked() {
             if state.zoom > 1.01 {
                 state.zoom = 1.0;
                 state.pan = egui::Vec2::ZERO;
@@ -829,6 +999,7 @@ fn paged_reader(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mut S
             let left_rect = Rect::from_min_size(group.min, vec2(height * left_aspect, height));
             let right_rect = Rect::from_min_size(pos2(left_rect.right(), group.top()), vec2(height * right_aspect, height));
             for (index, page_rect) in [(left, left_rect), (right, right_rect)] {
+                state.page_rects.push((index, page_rect));
                 let page_url = state.pages[index].clone();
                 match shared.images.get(&page_url, Kind::Page) {
                     State::Ready(loaded) => draw_loaded(&painter, loaded, page_rect, tint),
@@ -853,6 +1024,7 @@ fn paged_reader(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mut S
                     let fit = (rect.width() / loaded.size.x).min(rect.height() / loaded.size.y) * state.zoom;
                     let page_rect = Rect::from_center_size(rect.center() + state.pan + shift, loaded.size * fit);
                     draw_loaded(&painter, loaded, page_rect, tint);
+                    state.page_rects.push((state.position, page_rect));
                 }
                 State::Loading => {
                     page_placeholder(ui, Rect::from_center_size(rect.center(), vec2(300.0, 300.0)), state.position, false);
@@ -883,6 +1055,104 @@ fn paged_reader(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mut S
         if let Some(pos) = response.interact_pointer_pos() {
             handle_tap(state, pos.x, rect, settings.tap_zones, true, rtl);
         }
+    }
+    if response.secondary_clicked() && state.position < state.pages.len() {
+        let pos = response.interact_pointer_pos();
+        let hit = state.page_rects.iter().find(|(_, r)| pos.is_some_and(|p| r.contains(p))).map(|(i, _)| *i);
+        state.menu_page = hit.or(Some(state.position));
+    }
+    if state.menu_page.is_some() {
+        response.context_menu(|ui| page_menu(ui, state, shared));
+    }
+}
+
+// right click on a page
+fn page_menu(ui: &mut Ui, state: &mut ReaderState, shared: &mut Shared) {
+    let Some(index) = state.menu_page.filter(|i| *i < state.pages.len()) else {
+        ui.close();
+        return;
+    };
+    ui.label(RichText::new(tf("Page {n}", &[("n", &(state.source_index.get(index).copied().unwrap_or(index) + 1))])).size(12.0).weak());
+    if ui.button(format!("{}  {}", icon::DOWNLOAD_SIMPLE, t("Save page as…"))).clicked() {
+        save_page(state, shared, index);
+        ui.close();
+    }
+    if ui.button(format!("{}  {}", icon::COPY, t("Copy page"))).clicked() {
+        copy_page(state, shared, index);
+        ui.close();
+    }
+    if state.double {
+        ui.separator();
+        let alone = state.pages.get(index).is_some_and(|url| state.alone.contains(images::base_url(url)));
+        let label = if alone { t("Pair this page again") } else { t("Show this page alone") };
+        if ui.button(format!("{}  {}", icon::FILE, label)).clicked() {
+            toggle_alone(state, index);
+            ui.close();
+        }
+        if ui.button(format!("{}  {}", icon::ARROWS_LEFT_RIGHT, t("Shift pairs by one page (O)"))).clicked() {
+            shift_pairs(state);
+            ui.close();
+        }
+    }
+}
+
+// name for a saved page, without characters windows doesn't allow
+fn page_file_name(state: &ReaderState, index: usize, extension: &str) -> String {
+    let page = state.source_index.get(index).copied().unwrap_or(index) + 1;
+    let half = match images::half_of(&state.pages[index]) {
+        Some(Half::Left) => " L",
+        Some(Half::Right) => " R",
+        None => "",
+    };
+    let name = format!("{} - {} - {page:03}{half}", state.manga_title, state.chapter.name);
+    let clean: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
+    format!("{}.{extension}", clean.trim())
+}
+
+fn page_bytes(state: &ReaderState, index: usize) -> Option<Vec<u8>> {
+    let url = state.pages.get(index)?;
+    images::disk::bytes(images::base_url(url), false).ok()
+}
+
+fn save_page(state: &ReaderState, shared: &mut Shared, index: usize) {
+    let Some(bytes) = page_bytes(state, index) else {
+        shared.router.toast_warning(t("The page isn't loaded yet."));
+        return;
+    };
+    let extension = match image::guess_format(&bytes) {
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::WebP) => "webp",
+        Ok(image::ImageFormat::Gif) => "gif",
+        _ => "jpg",
+    };
+    let picked = rfd::FileDialog::new()
+        .set_title(t("Save page as…"))
+        .set_file_name(page_file_name(state, index, extension))
+        .add_filter(t("Image"), &[extension])
+        .save_file();
+    let Some(path) = picked else { return };
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => shared.router.toast(t("Page saved")),
+        Err(error) => {
+            crate::log::warn(format!("saving a page failed: {error}"));
+            shared.router.toast_warning(t("Couldn't save the page."));
+        }
+    }
+}
+
+fn copy_page(state: &ReaderState, shared: &mut Shared, index: usize) {
+    let copied = page_bytes(state, index)
+        .and_then(|bytes| image::load_from_memory(&bytes).ok())
+        .and_then(|image| {
+            let rgba = image.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            let data = arboard::ImageData { width: width as usize, height: height as usize, bytes: std::borrow::Cow::Owned(rgba.into_raw()) };
+            arboard::Clipboard::new().ok()?.set_image(data).ok()
+        });
+    if copied.is_some() {
+        shared.router.toast(t("Page copied"));
+    } else {
+        shared.router.toast_warning(t("Couldn't copy the page."));
     }
 }
 
@@ -948,11 +1218,11 @@ fn toggle_button(ui: &mut Ui, rect: Rect, state: &mut ReaderState) {
         }
         return;
     }
+    // a small dim dot menu, it shouldn't catch the eye while reading
     let painter = ui.ctx().layer_painter(layer);
-    painter.circle_filled(center, 17.0, Color32::from_rgba_unmultiplied(28, 26, 38, (210.0 * strength) as u8));
-    painter.circle_stroke(center, 16.5, Stroke::new(1.0, Color32::from_white_alpha((40.0 * strength) as u8)));
-    let glyph = if state.show_chrome { icon::EYE_SLASH } else { icon::SLIDERS_HORIZONTAL };
-    painter.text(center, Align2::CENTER_CENTER, glyph, theme::icon_font(16.0), Color32::from_white_alpha((255.0 * strength) as u8));
+    painter.circle_filled(center, 14.0, Color32::from_black_alpha((140.0 * strength) as u8));
+    let glyph = if state.show_chrome { icon::X } else { icon::DOTS_THREE };
+    painter.text(center, Align2::CENTER_CENTER, glyph, theme::icon_font(15.0), Color32::from_white_alpha((235.0 * strength) as u8));
     let response = response.on_hover_text(if state.show_chrome { t("Hide controls (Tab)") } else { t("Show controls (Tab)") });
     if response.clicked() {
         state.show_chrome = !state.show_chrome;
@@ -1013,7 +1283,8 @@ fn chrome(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mut Shared,
     let full = slot();
     let list = slot();
     let pages_button = if paged { Some(slot()) } else { None };
-    let title_right = pages_button.unwrap_or(list).left() - 10.0;
+    let auto_button = if !paged && matches!(state.phase, Phase::Loaded) { Some(slot()) } else { None };
+    let title_right = pages_button.or(auto_button).unwrap_or(list).left() - 10.0;
     let title_width = (title_right - close.right() - 10.0).clamp(0.0, 520.0);
     let title = Rect::from_min_size(pos2(close.right() + 10.0, top.top()), vec2(title_width, size.y));
 
@@ -1043,6 +1314,12 @@ fn chrome(ui: &mut Ui, rect: Rect, state: &mut ReaderState, shared: &mut Shared,
         let glyph = if state.double { icon::BOOK_OPEN } else { icon::FILE };
         if hud_button(&mut layer, button, "reader-two-pages", glyph, state.double, shown, t("Two pages (T)")) {
             toggle_two_pages(state, shared);
+        }
+    }
+    if let Some(button) = auto_button {
+        let (glyph, hint) = if state.auto_scroll { (icon::PAUSE, t("Stop auto scroll (P)")) } else { (icon::PLAY, t("Auto scroll (P)")) };
+        if hud_button(&mut layer, button, "reader-auto-scroll", glyph, state.auto_scroll, shown, hint) {
+            state.auto_scroll = !state.auto_scroll;
         }
     }
 
@@ -1291,6 +1568,40 @@ pub fn reader_options(ui: &mut Ui, shared: &mut Shared) {
     changed |= widgets::toggle_row(ui, &mut settings.tap_zones, t("Tap zones: click the left or right edge to turn the page"));
     changed |= widgets::toggle_row(ui, &mut settings.page_animation, t("Page turn animation"));
     changed |= widgets::toggle_row(ui, &mut settings.reader_progress_bar, t("Progress line at the bottom"));
+    changed |= widgets::toggle_row(ui, &mut settings.hide_controls_on_scroll, t("Hide the controls while scrolling or turning pages"));
+    changed |= widgets::toggle_row(ui, &mut settings.double_click_zoom, t("Double click to zoom (paged mode)"));
+    ui.add_space(8.0);
+
+    ui.label(RichText::new(t("Pages")).font(theme::bold_font(14.5)));
+    changed |= widgets::toggle_row(ui, &mut settings.crop_borders, t("Crop borders: cut plain white or black edges off the pages"));
+    changed |= widgets::toggle_row(ui, &mut settings.split_wide, t("Split wide pages into two halves"));
+    if settings.split_wide {
+        changed |= widgets::toggle_row(ui, &mut settings.split_reverse, t("Reverse split order"));
+    }
+    ui.label(RichText::new(t("Paged mode with one page on screen. A two-page drawing is shown one half at a time.")).size(12.0).color(palette.tertiary));
+    ui.add_space(8.0);
+
+    ui.label(RichText::new(t("Pages to load ahead")).font(theme::bold_font(14.5)));
+    ui.horizontal(|ui| {
+        let mut ahead = settings.preload_pages as f32;
+        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(120.0, 320.0);
+        if widgets::slider(ui, &mut ahead, 1.0..=15.0, Some(1.0), false).changed() {
+            settings.preload_pages = ahead.round() as u32;
+            changed = true;
+        }
+        ui.label(RichText::new(settings.preload_pages.to_string()).color(palette.secondary));
+    });
+    ui.label(RichText::new(t("More pages ahead means less waiting, but uses more data and memory.")).size(12.0).color(palette.tertiary));
+    ui.add_space(8.0);
+
+    ui.label(RichText::new(t("Auto scroll speed")).font(theme::bold_font(14.5)));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon::PERSON_SIMPLE_WALK).color(palette.secondary));
+        ui.spacing_mut().slider_width = (ui.available_width() - 70.0).clamp(120.0, 320.0);
+        changed |= widgets::slider(ui, &mut settings.auto_scroll_speed, 20.0..=600.0, None, true).changed();
+        ui.label(RichText::new(icon::PERSON_SIMPLE_RUN).color(palette.secondary));
+    });
+    ui.label(RichText::new(t("Vertical mode. Press P or the play button while reading.")).size(12.0).color(palette.tertiary));
     ui.add_space(6.0);
 
     ui.label(RichText::new(t("Background")).font(theme::bold_font(14.5)));
@@ -1324,7 +1635,7 @@ pub fn reader_options(ui: &mut Ui, shared: &mut Shared) {
     changed |= widgets::toggle_row(ui, &mut settings.keep_awake, t("Keep screen on while reading"));
     ui.add_space(6.0);
     ui.label(
-        RichText::new(t("Keys: ← → or A D turn pages · Space / PgDn scroll · hold ↑ ↓ to scroll smoothly · T two pages · C chapters · F full screen · Tab shows the controls · Esc close"))
+        RichText::new(t("Keys: ← → or A D turn pages · Space / PgDn scroll · hold ↑ ↓ to scroll smoothly · P auto scroll · T two pages · O shift pairs · C chapters · F full screen · Tab shows the controls · Esc close · right-click a page to save or copy it"))
             .size(12.0)
             .color(palette.tertiary),
     );
@@ -1336,7 +1647,7 @@ pub fn reader_options(ui: &mut Ui, shared: &mut Shared) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Spread, settle, spread_from, spread_to, step};
+    use super::{Spread, settle, shift, spread_from, spread_to, step};
 
     // every spread from the first page to the end of the chapter
     fn walk_forward(count: usize, wide: impl Fn(usize) -> bool) -> Vec<(usize, Option<usize>)> {
@@ -1411,5 +1722,25 @@ mod tests {
         assert_eq!((settled.first, settled.second), (4, None));
         let back = step(Some(settled), -1, 8, &wide).unwrap();
         assert_eq!((back.first, back.second), (3, None));
+    }
+
+    #[test]
+    fn shifting_moves_the_pairs_by_one_page() {
+        let count = 7;
+        let none = |_: usize| false;
+        // (1, 2) was out of step with the book: 1 stands alone and the pairs continue from 2
+        let shifted = shift(spread_from(1, count, &none), count, &none);
+        assert_eq!((shifted.first, shifted.second), (1, None));
+        assert_eq!(settle(shifted, count, &none), shifted);
+        let next = step(Some(shifted), 1, count, &none).unwrap();
+        assert_eq!((next.first, next.second), (2, Some(3)));
+        // shifting a page on its own pairs it with the next one, even the cover
+        let cover = shift(spread_from(0, count, &none), count, &none);
+        assert_eq!((cover.first, cover.second), (0, Some(1)));
+        assert_eq!(settle(cover, count, &none), cover);
+        // a wide neighbour can't be paired
+        let wide = |i: usize| i == 1;
+        let kept = shift(spread_from(0, count, &wide), count, &wide);
+        assert_eq!((kept.first, kept.second), (0, None));
     }
 }

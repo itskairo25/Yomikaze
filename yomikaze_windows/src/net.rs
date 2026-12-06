@@ -24,7 +24,7 @@ pub fn is_online() -> bool {
 }
 
 fn probe() -> bool {
-    let targets = ["weebcentral.com:443", "1.1.1.1:443"];
+    let targets = ["github.com:443", "1.1.1.1:443"];
     targets.iter().any(|target| {
         target
             .to_socket_addrs()

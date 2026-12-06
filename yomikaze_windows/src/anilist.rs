@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::i18n::t;
 use crate::model::{Chapter, MangaDetail};
-use crate::source::{self, SearchSort};
+use crate::source;
 use crate::store::{self, catalog};
 
 // your own client from https://anilist.co/settings/developer with the redirect url
@@ -420,12 +420,13 @@ impl Worker {
         self.api(token, query, json!({ "search": local.title })).ok()?["Media"]["id"].as_i64()
     }
 
-    // finds the weebcentral series for an anilist entry
+    // finds the anilist entry in one of the installed sources
     fn find_on_site(&mut self, id: i64, entry: &Entry) -> Option<MangaDetail> {
         let wanted: Vec<String> = entry.titles.iter().map(|t| normalize(t)).collect();
-        for title in entry.titles.iter().take(2) {
+        let sources = crate::ext::installed();
+        for (source, title) in sources.iter().flat_map(|s| entry.titles.iter().take(2).map(move |t| (s, t))) {
             Self::wait(&mut self.last_site, SITE_GAP);
-            let Ok(page) = source::search(title, SearchSort::BestMatch, None, 0, true) else { continue };
+            let Ok(page) = crate::ext::search(&source.id, Some(title), 1) else { continue };
             for card in page.items.iter().take(3) {
                 let Some(detail) = self.detail(&card.id) else { continue };
                 let same_title = wanted.contains(&normalize(&detail.title));
@@ -555,7 +556,7 @@ impl Worker {
     }
 }
 
-fn normalize(title: &str) -> String {
+pub fn normalize(title: &str) -> String {
     title.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 

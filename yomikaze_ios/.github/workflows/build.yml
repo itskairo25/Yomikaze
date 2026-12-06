@@ -19,7 +19,7 @@ jobs:
   build:
     # intel by default, the arm64 macos pool is often out of capacity
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
-    timeout-minutes: 30
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
 
@@ -34,10 +34,11 @@ jobs:
           swiftc -parse-as-library -O \
             Yomikaze/Models/SourceModels.swift \
             Yomikaze/Services/HTMLScraping.swift \
-            Yomikaze/Services/WeebCentral.swift \
+            Yomikaze/Services/WeebCentral.swift             Yomikaze/Services/LocalLibrary.swift             Yomikaze/Services/OPDS.swift             Yomikaze/Services/AppLog.swift             Yomikaze/Services/Localization.swift \
             Yomikaze/Services/Artwork.swift \
             Yomikaze/Services/BackupFormat.swift \
             Tools/SmokeTest/SmokeTest.swift \
+            Tools/SmokeTest/SourceStubs.swift \
             -o smoke-test
           ./smoke-test
 

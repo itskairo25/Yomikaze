@@ -1,6 +1,8 @@
+import Photos
 import SwiftData
 import SwiftUI
 import UIKit
+import VisionKit
 
 struct ReaderView: View {
     let request: ReaderRequest
@@ -16,6 +18,16 @@ struct ReaderView: View {
     @AppStorage(SettingsKey.readerTwoPages) private var twoPagesRaw = "auto"
     @AppStorage(SettingsKey.readerProgressBar) private var progressBar = true
     @AppStorage(SettingsKey.readerWidth) private var readerWidth = 900.0
+    @AppStorage(SettingsKey.readerCrop) private var cropBorders = false
+    @AppStorage(SettingsKey.readerSplit) private var splitWide = false
+    @AppStorage(SettingsKey.readerSplitReverse) private var splitReverse = false
+    @AppStorage(SettingsKey.readerAutoScrollSpeed) private var autoScrollSpeed = 90.0
+    @AppStorage(SettingsKey.readerPreload) private var preloadCount = 5
+    @AppStorage(SettingsKey.readerHideOnScroll) private var hideOnScroll = true
+    @AppStorage(SettingsKey.readerSwipeToClose) private var swipeToClose = true
+    // how far a page is pulled down (paged) or the chapter past its top (vertical), to close the reader
+    @State private var pull: CGFloat = 0
+    @State private var overscroll: CGFloat = 0
     @State private var showChapters = false
     // the page counter that shows for a moment after each page change
     @State private var pageFlash = false
@@ -23,8 +35,8 @@ struct ReaderView: View {
     // page lists of the next chapter, fetched near the end so it opens at once
     @State private var nextPages: [String: [URL]] = [:]
     @State private var preparingNext: String?
-    // width / height of each loaded page, for pairing pages up
-    @State private var aspects: [Int: CGFloat] = [:]
+    // width / height of each loaded page, for pairing pages up and splitting wide ones
+    @State private var aspects: [URL: CGFloat] = [:]
     // progress is written a moment after the page settles, not on every page
     @State private var saveTask: Task<Void, Never>?
     @State private var showSettings = false
@@ -33,17 +45,39 @@ struct ReaderView: View {
 
     @State private var chapters: [Chapter]
     @State private var chapter: Chapter
+    // the pages as the site lists them
+    @State private var source: [URL] = []
+    // the pages as shown: with the crop mark, and wide pages split in two halves
     @State private var pages: [URL] = []
+    // for every shown page, the page of the site it comes from
+    @State private var sourceIndex: [Int] = []
+    @State private var layout = PageLayout(crop: false, split: false)
+    // pages the reader set to stand alone in two-page mode, by their plain link
+    @State private var standalone: Set<String> = []
+    // pages where pairing was shifted by one page
+    @State private var shifted: Set<Int> = []
     @State private var phase: Phase = .loading
     // page at the top (vertical) or on screen (paged)
     @State private var position: Int?
     @State private var reachedEnd = false
     @State private var showChrome = false
+    @State private var autoScrolling = false
+    // the slider is being dragged
+    @State private var scrubbing = false
+    // a page change made by the controls, which shouldn't hide them
+    @State private var keepChrome = false
+    @State private var toast: String?
+    @State private var toastTask: Task<Void, Never>?
 
     enum Phase: Equatable {
         case loading
         case loaded
         case failed(String)
+    }
+
+    struct PageLayout: Equatable {
+        var crop: Bool
+        var split: Bool
     }
 
     init(request: ReaderRequest) {
@@ -80,18 +114,35 @@ struct ReaderView: View {
         }
     }
 
+    // crop and split are for paged mode, split only with one page on screen
+    private var wantedLayout: PageLayout {
+        let paged = mode != .vertical
+        return PageLayout(crop: paged && cropBorders, split: paged && splitWide && !twoPages)
+    }
+
     struct Spread: Hashable {
         var first: Int
         var second: Int?
     }
 
-    // the cover stands alone, then pages pair up. a wide page (a two-page drawing) stands alone too.
+    // a two-page drawing, or a page the reader set apart
+    private func isWide(_ index: Int) -> Bool {
+        guard pages.indices.contains(index) else { return false }
+        let url = pages[index]
+        return standalone.contains(PageVariant.base(url).absoluteString) || (aspects[url] ?? 0.7) > 1.05
+    }
+
+    // the cover stands alone, then pages pair up. a wide page stands alone too.
+    // shifting at a page flips whether it starts a pair, the pages after it follow.
     private var spreads: [Spread] {
-        let wide = { (index: Int) in (aspects[index] ?? 0.7) > 1.05 }
         var result: [Spread] = []
         var index = 0
         while index < pages.count {
-            if index == 0 || wide(index) || index + 1 >= pages.count || wide(index + 1) {
+            var single = index == 0
+            if shifted.contains(index) {
+                single.toggle()
+            }
+            if single || isWide(index) || index + 1 >= pages.count || isWide(index + 1) {
                 result.append(Spread(first: index))
                 index += 1
             } else {
@@ -106,12 +157,30 @@ struct ReaderView: View {
         min(max(position ?? 0, 0), max(pages.count - 1, 0))
     }
 
+    // the page of the site on screen, what progress is saved by
+    private var sourcePage: Int {
+        guard !sourceIndex.isEmpty else { return currentPage }
+        return sourceIndex[min(currentPage, sourceIndex.count - 1)]
+    }
+
+    private var currentSpread: Spread? {
+        guard twoPages, let position, position < pages.count else { return nil }
+        return spreads.first { $0.first == position || $0.second == position }
+    }
+
     var body: some View {
         ZStack {
             (ReaderBackground(rawValue: backgroundRaw) ?? .black).color
                 .ignoresSafeArea()
 
             content
+                .offset(y: pull)
+                .scaleEffect(1 - min(pull / 2000, 0.08))
+                .environment(\.readerChromeVisible, chromeVisible)
+
+            if pullAmount > 6 {
+                pullHint
+            }
 
             // software dimming, goes darker than the lowest screen brightness
             if dim > 0 {
@@ -132,6 +201,19 @@ struct ReaderView: View {
 
             if !chromeVisible {
                 controlsButton
+            }
+
+            if let toast {
+                Text(toast)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .glassEffect(.regular, in: Capsule())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, 70)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .allowsHitTesting(false)
             }
         }
         .onGeometryChange(for: CGRect.self) { proxy in
@@ -166,10 +248,23 @@ struct ReaderView: View {
                 self.position = spread.first
                 return
             }
+            if keepChrome {
+                keepChrome = false
+            } else if showChrome, hideOnScroll, !scrubbing, phase == .loaded {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showChrome = false
+                }
+            }
             scheduleSave()
             prefetchUpcomingPages()
             flashPageCounter()
             prepareNextChapter()
+        }
+        .onChange(of: wantedLayout) { _, _ in
+            rebuild()
+        }
+        .onChange(of: modeRaw) { _, _ in
+            autoScrolling = false
         }
         .background {
             keyboardShortcuts
@@ -179,6 +274,7 @@ struct ReaderView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            autoScrolling = false
             saveTask?.cancel()
             saveProgress()
             try? context.save()
@@ -209,10 +305,22 @@ struct ReaderView: View {
         ScrollView(.vertical) {
             LazyVStack(spacing: pageGap ? 12 : 0) {
                 ForEach(pages.indices, id: \.self) { index in
-                    ReaderPage(url: pages[index], index: index, paged: false, onTap: handleTap)
+                    ReaderPage(
+                        url: pages[index],
+                        index: index,
+                        paged: false,
+                        onTap: handleTap,
+                        onSave: { url in savePage(url) },
+                        onCopy: { url in copyPage(url) }
+                    )
                 }
                 chapterEnd
                     .id(pages.count)
+            }
+            .background {
+                AutoScroller(running: autoScrolling, speed: autoScrollSpeed) {
+                    autoScrolling = false
+                }
             }
             // on an ipad the pages keep a readable width instead of filling a wide screen
             .frame(maxWidth: UIDevice.current.userInterfaceIdiom == .pad ? CGFloat(readerWidth) : .infinity)
@@ -221,6 +329,19 @@ struct ReaderView: View {
         }
         .scrollPosition(id: $position, anchor: .top)
         .scrollIndicators(.hidden)
+        // pulled down past the first page and let go: close
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            min(max(0, -(geometry.contentOffset.y + geometry.contentInsets.top)), 200).rounded()
+        } action: { _, value in
+            if swipeToClose {
+                overscroll = value
+            }
+        }
+        .onScrollPhaseChange { old, new in
+            if old == .interacting, new != .interacting, swipeToClose, overscroll >= Self.pullToClose {
+                dismiss()
+            }
+        }
         .ignoresSafeArea()
         .contentShape(Rectangle())
         .onTapGesture(coordinateSpace: .global) { point in
@@ -258,15 +379,52 @@ struct ReaderView: View {
         // right-to-left paging is a mirrored scroll view
         .environment(\.layoutDirection, mode == .pagedRTL ? .rightToLeft : .leftToRight)
         .ignoresSafeArea()
+        .environment(\.readerPull, swipeToClose ? pullHandler : nil)
         .id("paged-" + mode.rawValue + "-\(twoPages)-" + chapter.id)
     }
 
-    private func page(_ index: Int) -> some View {
-        ReaderPage(url: pages[index], index: index, paged: true, onTap: handleTap) { index, aspect in
-            // only two pages need the shapes, otherwise this would redraw the reader per page
-            if twoPages, aspects[index] != aspect {
-                aspects[index] = aspect
+    private static let pullToClose: CGFloat = 110
+
+    private var pullAmount: CGFloat {
+        mode == .vertical ? overscroll : pull
+    }
+
+    // a page pulled down far enough, or flicked down, closes the reader
+    private var pullHandler: ReaderPull {
+        ReaderPull(
+            changed: { distance in
+                pull = distance
+            },
+            ended: { distance, velocity in
+                if distance >= Self.pullToClose || (velocity > 900 && distance > 40) {
+                    dismiss()
+                } else {
+                    withAnimation(.spring(duration: 0.3)) {
+                        pull = 0
+                    }
+                }
             }
+        )
+    }
+
+    private var pullHint: some View {
+        let ready = pullAmount >= Self.pullToClose
+        return Label(ready ? tr("Release to close") : tr("Pull down to close"), systemImage: ready ? "xmark" : "chevron.down")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .glassEffect(.regular, in: Capsule())
+            .opacity(min(1, pullAmount / Self.pullToClose))
+            .animation(.easeOut(duration: 0.15), value: ready)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .padding(.top, 54)
+            .allowsHitTesting(false)
+    }
+
+    private func page(_ index: Int) -> some View {
+        ReaderPage(url: pages[index], index: index, paged: true, onTap: handleTap) { url, aspect in
+            recordAspect(url, aspect)
         }
     }
 
@@ -274,11 +432,11 @@ struct ReaderView: View {
     // the first page sits on the right, like a printed manga.
     private func spreadView(_ spread: Spread) -> some View {
         GeometryReader { proxy in
-            if let second = spread.second {
+            if let second = spread.second, pages.indices.contains(second) {
                 let left = mode == .pagedRTL ? second : spread.first
                 let right = mode == .pagedRTL ? spread.first : second
-                let leftAspect = aspects[left] ?? 0.7
-                let rightAspect = aspects[right] ?? 0.7
+                let leftAspect = aspects[pages[left]] ?? 0.7
+                let rightAspect = aspects[pages[right]] ?? 0.7
                 let height = min(proxy.size.height, proxy.size.width / (leftAspect + rightAspect))
                 HStack(spacing: 0) {
                     page(left)
@@ -287,11 +445,90 @@ struct ReaderView: View {
                         .frame(width: height * rightAspect, height: height)
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
-            } else {
+            } else if pages.indices.contains(spread.first) {
                 page(spread.first)
                     .frame(width: proxy.size.width, height: proxy.size.height)
             }
         }
+    }
+
+    // only two pages and splitting need the shapes, otherwise this would redraw the reader per page
+    private func recordAspect(_ url: URL, _ aspect: CGFloat) {
+        guard twoPages || layout.split else { return }
+        if aspects[url] != aspect {
+            aspects[url] = aspect
+        }
+        splitIfWide(url, aspect: aspect)
+    }
+
+    // a two-page drawing becomes its two halves, in reading order
+    private func splitIfWide(_ url: URL, aspect: CGFloat) {
+        guard layout.split, aspect > 1.05, PageVariant.half(url) == nil,
+              let index = pages.firstIndex(of: url) else { return }
+        let leftFirst = (mode != .pagedRTL) != splitReverse
+        let first: PageHalf = leftFirst ? .left : .right
+        let second: PageHalf = leftFirst ? .right : .left
+        pages.replaceSubrange(index...index, with: [
+            PageVariant.make(url, crop: layout.crop, half: first),
+            PageVariant.make(url, crop: layout.crop, half: second),
+        ])
+        if sourceIndex.indices.contains(index) {
+            sourceIndex.insert(sourceIndex[index], at: index)
+        }
+        if let position, index < position {
+            keepChrome = true
+            self.position = position + 1
+        }
+    }
+
+    // the shown pages made again from the site's pages after a setting changed, on the same page
+    private func rebuild() {
+        let target = wantedLayout
+        guard target != layout else { return }
+        guard !source.isEmpty else {
+            layout = target
+            return
+        }
+        let atEnd = (position ?? 0) >= pages.count
+        let keep = sourcePage
+        layout = target
+        pages = source.map { PageVariant.make($0, crop: target.crop, half: nil) }
+        sourceIndex = Array(source.indices)
+        keepChrome = true
+        position = atEnd ? pages.count : min(keep, pages.count - 1)
+    }
+
+    // the pairs went out of step with the book: the pair on screen falls apart, or the page on
+    // its own pairs up with the next one
+    private func shiftPairs() {
+        guard let spread = currentSpread else { return }
+        let first = spread.first
+        if shifted.contains(first) {
+            shifted.remove(first)
+        } else {
+            shifted.insert(first)
+        }
+        keepChrome = true
+        position = first
+        flash(tr("Pairs shifted by one page"))
+    }
+
+    private func isStandalone(_ index: Int) -> Bool {
+        guard pages.indices.contains(index) else { return false }
+        return standalone.contains(PageVariant.base(pages[index]).absoluteString)
+    }
+
+    // a page set to stand alone in two-page mode, or paired again
+    private func toggleStandalone(_ index: Int) {
+        guard pages.indices.contains(index) else { return }
+        let key = PageVariant.base(pages[index]).absoluteString
+        if standalone.contains(key) {
+            standalone.remove(key)
+        } else {
+            standalone.insert(key)
+        }
+        keepChrome = true
+        position = index
     }
 
     // arrow keys, space and escape on an ipad keyboard
@@ -310,6 +547,10 @@ struct ReaderView: View {
                 .keyboardShortcut("t", modifiers: [])
             Button("") { showChapters = true }
                 .keyboardShortcut("c", modifiers: [])
+            Button("") { toggleAutoScroll() }
+                .keyboardShortcut("p", modifiers: [])
+            Button("") { shiftPairs() }
+                .keyboardShortcut("o", modifiers: [])
         }
         .opacity(0)
         .accessibilityHidden(true)
@@ -317,7 +558,18 @@ struct ReaderView: View {
 
     private func toggleTwoPages() {
         guard mode != .vertical else { return }
+        keepChrome = true
         twoPagesRaw = twoPages ? "off" : "on"
+    }
+
+    private func toggleAutoScroll() {
+        guard mode == .vertical, phase == .loaded else { return }
+        autoScrolling.toggle()
+        if autoScrolling {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showChrome = false
+            }
+        }
     }
 
     private var chapterEnd: some View {
@@ -374,9 +626,9 @@ struct ReaderView: View {
         CornerControlsButton(label: tr("Show controls")) {
             toggleChrome()
         }
-        .frame(width: 46, height: 46)
-        .padding(.trailing, 10)
-        .padding(.bottom, 2)
+        .frame(width: 34, height: 34)
+        .padding(.trailing, 14)
+        .padding(.bottom, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         .transition(.opacity)
     }
@@ -410,65 +662,106 @@ struct ReaderView: View {
                 .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(request.mangaTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Text(chapter.name)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                // the title opens the chapter list, everything else is in the menu
+                Button {
+                    showChapters = true
+                } label: {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(request.mangaTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text(chapter.name)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 18)
+                    .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                    .contentShape(Capsule())
+                    .glassEffect(.regular.interactive(), in: Capsule())
                 }
-                .padding(.horizontal, 18)
-                .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-                .glassEffect(.regular, in: Capsule())
+                .buttonStyle(.plain)
+                .accessibilityLabel(tr("Chapters"))
 
+                pageMenu
+            }
+        }
+    }
+
+    // what can be done with the page on screen
+    private var pageMenu: some View {
+        Menu {
+            if phase == .loaded, pages.indices.contains(currentPage), (position ?? 0) < pages.count {
+                let url = pages[currentPage]
+                Button {
+                    savePage(url)
+                } label: {
+                    Label(tr("Save page to Photos"), systemImage: "square.and.arrow.down")
+                }
+                Button {
+                    copyPage(url)
+                } label: {
+                    Label(tr("Copy page"), systemImage: "doc.on.doc")
+                }
+                if let spread = currentSpread {
+                    Section {
+                        ForEach([spread.first] + (spread.second.map { [$0] } ?? []), id: \.self) { index in
+                            Button {
+                                toggleStandalone(index)
+                            } label: {
+                                if isStandalone(index) {
+                                    Label(tr("Pair page {n} again", ["n": index + 1]), systemImage: "book.pages")
+                                } else {
+                                    Label(tr("Show page {n} alone", ["n": index + 1]), systemImage: "rectangle.portrait")
+                                }
+                            }
+                        }
+                        Button {
+                            shiftPairs()
+                        } label: {
+                            Label(tr("Shift pairs by one page"), systemImage: "arrow.left.arrow.right")
+                        }
+                    }
+                }
+            }
+            Section {
+                Button {
+                    showChapters = true
+                } label: {
+                    Label(tr("Chapters"), systemImage: "list.bullet")
+                }
                 if mode != .vertical {
                     Button {
                         toggleTwoPages()
                     } label: {
-                        Image(systemName: twoPages ? "book.pages.fill" : "rectangle.portrait")
-                            .font(.body.weight(.semibold))
-                            .frame(width: 30, height: 30)
+                        Label(tr("Two pages"), systemImage: twoPages ? "checkmark" : "book.pages")
                     }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.circle)
-                    .accessibilityLabel(tr("Two pages"))
                 }
-
-                Button {
-                    showChapters = true
-                } label: {
-                    Image(systemName: "list.bullet")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 30, height: 30)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .accessibilityLabel(tr("Chapters"))
-
-                Button {
-                    toggleChrome()
-                } label: {
-                    Image(systemName: "eye.slash")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 30, height: 30)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .accessibilityLabel(tr("Hide controls"))
-
                 Button {
                     showSettings = true
                 } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 30, height: 30)
+                    Label(tr("Reader settings"), systemImage: "gearshape")
                 }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
+                Button {
+                    toggleChrome()
+                } label: {
+                    Label(tr("Hide controls"), systemImage: "eye.slash")
+                }
             }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.body.weight(.semibold))
+                .frame(width: 46, height: 46)
+                .contentShape(Circle())
+                .glassEffect(.regular.interactive(), in: Circle())
         }
+        .accessibilityLabel(tr("Page"))
     }
 
     private var bottomBar: some View {
@@ -486,6 +779,19 @@ struct ReaderView: View {
             .disabled(previousChapter == nil)
             .opacity(previousChapter == nil ? 0.35 : 1)
 
+            if mode == .vertical {
+                Button {
+                    toggleAutoScroll()
+                } label: {
+                    Image(systemName: autoScrolling ? "pause.fill" : "play.fill")
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(autoScrolling ? tr("Stop auto scroll") : tr("Auto scroll"))
+            }
+
             VStack(spacing: 2) {
                 if pages.count > 1 {
                     Slider(
@@ -494,7 +800,10 @@ struct ReaderView: View {
                             set: { position = Int($0.rounded()) }
                         ),
                         in: 0...Double(pages.count - 1),
-                        step: 1
+                        step: 1,
+                        onEditingChanged: { editing in
+                            scrubbing = editing
+                        }
                     )
                 }
                 Text("\(currentPage + 1) / \(pages.count)")
@@ -580,6 +889,8 @@ struct ReaderView: View {
     }
 
     private func flashPageCounter() {
+        // the counter only gets in the way while the page glides by itself
+        guard !autoScrolling else { return }
         flashTask?.cancel()
         withAnimation(.easeOut(duration: 0.15)) {
             pageFlash = true
@@ -590,6 +901,54 @@ struct ReaderView: View {
             withAnimation(.easeIn(duration: 0.3)) {
                 pageFlash = false
             }
+        }
+    }
+
+    private func flash(_ message: String) {
+        toastTask?.cancel()
+        withAnimation(.spring(duration: 0.35)) {
+            toast = message
+        }
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.3)) {
+                toast = nil
+            }
+        }
+    }
+
+    private func savePage(_ url: URL) {
+        Task {
+            guard let image = await ImageLoader.original(for: url) else {
+                flash(tr("Couldn't load the page."))
+                return
+            }
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                flash(tr("Yomikaze may not add photos. You can allow it in the Settings app."))
+                return
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    _ = PHAssetChangeRequest.creationRequestForAsset(from: image)
+                }
+                flash(tr("Saved to Photos"))
+            } catch {
+                AppLog.warn("saving a page to photos failed: \(error.localizedDescription)")
+                flash(tr("Couldn't save the page."))
+            }
+        }
+    }
+
+    private func copyPage(_ url: URL) {
+        Task {
+            guard let image = await ImageLoader.original(for: url) else {
+                flash(tr("Couldn't load the page."))
+                return
+            }
+            UIPasteboard.general.image = image
+            flash(tr("Page copied"))
         }
     }
 
@@ -605,7 +964,8 @@ struct ReaderView: View {
             }
             return
         }
-        guard preparingNext != next.id, context.downloadedChapter(next.id) == nil, NetworkMonitor.shared.isOnline else { return }
+        guard preparingNext != next.id, context.downloadedChapter(next.id) == nil else { return }
+        guard LocalLibrary.isLocal(next.id) || NetworkMonitor.shared.isOnline else { return }
         preparingNext = next.id
         Task {
             if let urls = try? await WeebCentral.shared.pages(chapterID: next.id), !urls.isEmpty {
@@ -636,6 +996,10 @@ struct ReaderView: View {
     }
 
     private func toggleChrome() {
+        // the controls coming up pause auto scroll, play carries on
+        if !showChrome && autoScrolling {
+            autoScrolling = false
+        }
         withAnimation(.easeInOut(duration: 0.2)) {
             showChrome.toggle()
         }
@@ -645,7 +1009,12 @@ struct ReaderView: View {
         saveProgress()
         try? context.save()
         phase = .loading
+        autoScrolling = false
+        source = []
         pages = []
+        sourceIndex = []
+        shifted = []
+        aspects = [:]
         position = nil
         reachedEnd = false
         chapter = target // restarts the .task(id:) above
@@ -662,6 +1031,7 @@ struct ReaderView: View {
         }
     }
 
+    // saved by the site's pages, so splitting wide pages doesn't move the place
     private func saveProgress() {
         guard phase == .loaded, !pages.isEmpty else { return }
         let finished = reachedEnd || (position ?? 0) >= pages.count - 1
@@ -669,15 +1039,15 @@ struct ReaderView: View {
             mangaID: request.mangaID,
             mangaTitle: request.mangaTitle,
             chapter: chapter,
-            page: currentPage,
-            pageCount: pages.count,
+            page: sourcePage,
+            pageCount: max(source.count, 1),
             completed: finished
         )
     }
 
     private func prefetchUpcomingPages() {
         guard phase == .loaded else { return }
-        let upcoming = Array(pages.dropFirst(currentPage + 1).prefix(5))
+        let upcoming = Array(pages.dropFirst(currentPage + 1).prefix(max(preloadCount, 1)))
         guard !upcoming.isEmpty else { return }
         Task.detached(priority: .utility) {
             for url in upcoming {
@@ -724,9 +1094,13 @@ struct ReaderView: View {
             if let saved = context.progress(chapterID: target.id), !saved.completed {
                 start = min(max(saved.page, 0), urls.count - 1)
             }
+            let shape = wantedLayout
             reachedEnd = false
+            layout = shape
+            source = urls
+            sourceIndex = Array(urls.indices)
             position = start
-            pages = urls
+            pages = urls.map { PageVariant.make($0, crop: shape.crop, half: nil) }
             phase = .loaded
             saveProgress()
             prefetchUpcomingPages()
@@ -734,11 +1108,110 @@ struct ReaderView: View {
             if Task.isCancelled {
                 return
             }
-            if NetworkMonitor.shared.isOnline {
+            AppLog.warn("chapter \(target.id) didn't open: \(error.localizedDescription)")
+            if LocalLibrary.isLocal(target.id) || NetworkMonitor.shared.isOnline {
                 phase = .failed(error.localizedDescription)
             } else {
                 phase = .failed(tr("You're offline and this chapter isn't downloaded."))
             }
+        }
+    }
+}
+
+// scrolls the vertical reader by itself. swiftui can't move a scroll view a few points at a
+// time, so this finds the uikit scroll view under it and moves that on every screen refresh.
+// it waits while a finger is on the page.
+struct AutoScroller: UIViewRepresentable {
+    let running: Bool
+    let speed: Double
+    let onEnd: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        context.coordinator.anchor = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.speed = speed
+        coordinator.onEnd = onEnd
+        if running {
+            coordinator.start()
+        } else {
+            coordinator.stop()
+        }
+    }
+
+    static func dismantleUIView(_ view: UIView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        weak var anchor: UIView?
+        var speed: Double = 90
+        var onEnd: () -> Void = {}
+        private var link: CADisplayLink?
+        private var lastTime: CFTimeInterval = 0
+        // the exact position, uikit rounds the offset to whole pixels
+        private var exact: CGFloat?
+
+        func start() {
+            guard link == nil else { return }
+            lastTime = 0
+            exact = nil
+            let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        }
+
+        func stop() {
+            link?.invalidate()
+            link = nil
+        }
+
+        private func scrollView() -> UIScrollView? {
+            var view = anchor?.superview
+            while let current = view {
+                if let scroll = current as? UIScrollView {
+                    return scroll
+                }
+                view = current.superview
+            }
+            return nil
+        }
+
+        @objc private func step(_ link: CADisplayLink) {
+            let now = link.timestamp
+            let previous = lastTime
+            lastTime = now
+            guard previous > 0, let scrollView = scrollView() else { return }
+            if scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating {
+                exact = nil
+                return
+            }
+            let bottom = scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
+            let current = scrollView.contentOffset.y
+            if current >= bottom - 1 {
+                stop()
+                onEnd()
+                return
+            }
+            // moved by hand since the last step
+            if let known = exact, abs(known - current) > 2 {
+                exact = nil
+            }
+            let elapsed = min(now - previous, 0.1)
+            let next = min((exact ?? current) + CGFloat(speed * elapsed), bottom)
+            exact = next
+            scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: next), animated: false)
         }
     }
 }
@@ -818,27 +1291,51 @@ struct ReaderPage: View {
     let paged: Bool
     let onTap: (CGPoint) -> Void
     // tells the reader the page's width / height once it is known
-    var onAspect: ((Int, CGFloat) -> Void)? = nil
+    var onAspect: ((URL, CGFloat) -> Void)? = nil
+    // touch and hold in vertical mode
+    var onSave: ((URL) -> Void)? = nil
+    var onCopy: ((URL) -> Void)? = nil
 
+    @AppStorage(SettingsKey.readerDoubleTapZoom) private var doubleTapZoom = true
+    @AppStorage(SettingsKey.readerLiveText) private var liveTextSetting = true
+    @Environment(\.readerPull) private var pull
+    @Environment(\.readerChromeVisible) private var chromeVisible
     @State private var image: UIImage?
+    // the link the image above belongs to, the reader can swap a page for its half
+    @State private var shownURL: URL?
     // width / height, remembered so the layout doesn't jump when the image is released
     @State private var aspect: CGFloat = 0.7
     @State private var failed = false
     @State private var attempt = 0
 
+    private struct LoadKey: Hashable {
+        let url: URL
+        let attempt: Int
+    }
+
     var body: some View {
         sized
-            .task(id: attempt) {
+            .task(id: LoadKey(url: url, attempt: attempt)) {
                 await load()
             }
             .onAppear {
                 if image == nil, let cached = ImageLoader.cached(url) {
-                    show(cached)
+                    show(cached, for: url)
+                }
+            }
+            .onChange(of: url) { _, newURL in
+                failed = false
+                if let cached = ImageLoader.cached(newURL) {
+                    show(cached, for: newURL)
+                } else {
+                    image = nil
+                    shownURL = nil
                 }
             }
             .onDisappear {
                 // free memory for pages that scrolled away, they come back from the cache
                 image = nil
+                shownURL = nil
             }
     }
 
@@ -858,11 +1355,42 @@ struct ReaderPage: View {
     private var pageContent: some View {
         if let image {
             if paged {
-                ZoomableImage(image: image, onTap: onTap)
+                ZoomableImage(
+                    image: image,
+                    doubleTapZoom: doubleTapZoom,
+                    liveText: liveText,
+                    liveTextButton: chromeVisible,
+                    pull: pull,
+                    onTap: onTap
+                )
+            } else if liveText {
+                // touch and hold selects text here, saving and copying stay in the page menu
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .overlay {
+                        LiveTextOverlay(image: image)
+                    }
             } else {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
+                    .contextMenu {
+                        if let onSave {
+                            Button {
+                                onSave(url)
+                            } label: {
+                                Label(tr("Save page to Photos"), systemImage: "square.and.arrow.down")
+                            }
+                        }
+                        if let onCopy {
+                            Button {
+                                onCopy(url)
+                            } label: {
+                                Label(tr("Copy page"), systemImage: "doc.on.doc")
+                            }
+                        }
+                    }
             }
         } else if failed {
             VStack(spacing: 12) {
@@ -894,24 +1422,30 @@ struct ReaderPage: View {
         }
     }
 
-    private func show(_ loaded: UIImage) {
+    private var liveText: Bool {
+        liveTextSetting && ImageAnalyzer.isSupported
+    }
+
+    private func show(_ loaded: UIImage, for link: URL) {
         if loaded.size.height > 0 {
             aspect = loaded.size.width / loaded.size.height
-            onAspect?(index, aspect)
+            onAspect?(link, aspect)
         }
         image = loaded
+        shownURL = link
     }
 
     private func load() async {
-        if image != nil {
+        let link = url
+        if image != nil && shownURL == link {
             return
         }
-        let loaded = await ImageLoader.image(for: url, maxWidth: 1500)
-        if Task.isCancelled {
+        let loaded = await ImageLoader.image(for: link, maxWidth: 1500)
+        if Task.isCancelled || link != url {
             return
         }
         if let loaded {
-            show(loaded)
+            show(loaded, for: link)
         } else {
             failed = true
         }
@@ -922,6 +1456,11 @@ struct ReaderPage: View {
 
 struct ZoomableImage: UIViewRepresentable {
     let image: UIImage
+    var doubleTapZoom: Bool = true
+    var liveText: Bool = false
+    // the live text button, only while the reader controls are up
+    var liveTextButton: Bool = false
+    var pull: ReaderPull? = nil
     let onTap: (CGPoint) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -943,7 +1482,14 @@ struct ZoomableImage: UIViewRepresentable {
         imageView.contentMode = .scaleAspectFit
         imageView.frame = scrollView.bounds
         imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        imageView.isUserInteractionEnabled = true
+        imageView.addInteraction(context.coordinator.live.interaction)
         scrollView.addSubview(imageView)
+
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.delegate = context.coordinator
+        scrollView.addGestureRecognizer(pan)
+        context.coordinator.pan = pan
 
         let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
@@ -953,22 +1499,60 @@ struct ZoomableImage: UIViewRepresentable {
         scrollView.addGestureRecognizer(doubleTap)
 
         context.coordinator.scrollView = scrollView
+        context.coordinator.doubleTap = doubleTap
         return scrollView
     }
 
     func updateUIView(_ scrollView: UIScrollView, context: Context) {
         context.coordinator.onTap = onTap
+        context.coordinator.pull = pull
+        // off, a single tap answers at once instead of waiting for a second one
+        context.coordinator.doubleTap?.isEnabled = doubleTapZoom
         if context.coordinator.imageView.image !== image {
             context.coordinator.imageView.image = image
             scrollView.zoomScale = 1
         }
+        context.coordinator.live.update(image, enabled: liveText, showButton: liveTextButton)
+    }
+
+    static func dismantleUIView(_ scrollView: UIScrollView, coordinator: Coordinator) {
+        coordinator.live.update(nil, enabled: false, showButton: false)
     }
 
     @MainActor
-    final class Coordinator: NSObject, UIScrollViewDelegate {
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         let imageView = UIImageView()
+        let live = LiveText()
         weak var scrollView: UIScrollView?
+        weak var doubleTap: UITapGestureRecognizer?
+        weak var pan: UIPanGestureRecognizer?
         var onTap: ((CGPoint) -> Void)?
+        var pull: ReaderPull?
+
+        // a page that isn't zoomed in can be pulled down to close the reader
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard recognizer === pan, let pan else { return true }
+            guard pull != nil, let scrollView, scrollView.zoomScale <= 1.01 else { return false }
+            let velocity = pan.velocity(in: scrollView)
+            return velocity.y > 0 && velocity.y > abs(velocity.x) * 1.4
+        }
+
+        // the page turning scroll view waits until this is sure it isn't a pull down
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            recognizer === pan && other is UIPanGestureRecognizer && other.view is UIScrollView
+        }
+
+        @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            let distance = max(0, recognizer.translation(in: nil).y)
+            switch recognizer.state {
+            case .began, .changed:
+                pull?.changed(distance)
+            case .ended:
+                pull?.ended(distance, recognizer.velocity(in: nil).y)
+            default:
+                pull?.ended(0, 0)
+            }
+        }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
             imageView
@@ -1008,15 +1592,18 @@ struct CornerControlsButton: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UIButton {
-        var config = UIButton.Configuration.glass()
+        // a small dim dot menu, it shouldn't catch the eye while reading
+        var config = UIButton.Configuration.plain()
         config.image = UIImage(
-            systemName: "slider.horizontal.3",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+            systemName: "ellipsis",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)
         )
+        config.baseForegroundColor = .white
+        config.background.backgroundColor = UIColor.black.withAlphaComponent(0.5)
         config.cornerStyle = .capsule
         let coordinator = context.coordinator
         let button = UIButton(configuration: config, primaryAction: UIAction { _ in coordinator.action() })
-        button.alpha = 0.6
+        button.alpha = 0.55
         button.accessibilityLabel = label
         return button
     }
@@ -1031,6 +1618,116 @@ struct CornerControlsButton: UIViewRepresentable {
 
         init(action: @escaping () -> Void) {
             self.action = action
+        }
+    }
+}
+
+// closing the reader by pulling a page down, handed to the pages of the paged reader
+struct ReaderPull {
+    var changed: (CGFloat) -> Void
+    var ended: (_ distance: CGFloat, _ velocity: CGFloat) -> Void
+}
+
+extension EnvironmentValues {
+    @Entry var readerPull: ReaderPull? = nil
+    @Entry var readerChromeVisible: Bool = false
+}
+
+// live text: select, copy, look up or translate the text on a page
+@MainActor
+final class LiveText: NSObject, ImageAnalysisInteractionDelegate {
+    private static let analyzer = ImageAnalyzer()
+
+    let interaction = ImageAnalysisInteraction()
+    private var task: Task<Void, Never>?
+    private weak var image: UIImage?
+
+    override init() {
+        super.init()
+        interaction.delegate = self
+        interaction.preferredInteractionTypes = []
+        interaction.isSupplementaryInterfaceHidden = true
+        // above the reader's bottom bar
+        interaction.supplementaryInterfaceContentInsets = UIEdgeInsets(top: 0, left: 0, bottom: 120, right: 8)
+    }
+
+    var hasAnalysis: Bool {
+        interaction.analysis != nil
+    }
+
+    func update(_ image: UIImage?, enabled: Bool, showButton: Bool) {
+        if interaction.isSupplementaryInterfaceHidden == showButton {
+            interaction.setSupplementaryInterfaceHidden(!showButton, animated: true)
+        }
+        guard enabled, let image else {
+            task?.cancel()
+            task = nil
+            self.image = nil
+            interaction.analysis = nil
+            interaction.preferredInteractionTypes = []
+            return
+        }
+        if image === self.image {
+            return
+        }
+        self.image = image
+        task?.cancel()
+        interaction.analysis = nil
+        interaction.preferredInteractionTypes = []
+        task = Task { [weak self] in
+            // pages flicked past aren't worth reading
+            try? await Task.sleep(for: .milliseconds(700))
+            if Task.isCancelled {
+                return
+            }
+            let configuration = ImageAnalyzer.Configuration([.text])
+            let analysis = try? await Self.analyzer.analyze(image, configuration: configuration)
+            guard !Task.isCancelled, let self, let analysis else { return }
+            self.interaction.analysis = analysis
+            self.interaction.preferredInteractionTypes = .automatic
+        }
+    }
+
+    // only on text, so taps elsewhere still turn pages and bring up the controls
+    func interaction(_ interaction: ImageAnalysisInteraction, shouldBeginAt point: CGPoint, for interactionType: ImageAnalysisInteraction.InteractionTypes) -> Bool {
+        interaction.hasActiveTextSelection || interaction.hasInteractiveItem(at: point) || interaction.analysisHasText(at: point)
+    }
+}
+
+// live text over a page of the vertical reader. it only takes touches on text, the rest go to the scroll view.
+struct LiveTextOverlay: UIViewRepresentable {
+    let image: UIImage
+
+    func makeCoordinator() -> LiveText {
+        LiveText()
+    }
+
+    func makeUIView(context: Context) -> LiveTextView {
+        let view = LiveTextView()
+        view.backgroundColor = .clear
+        view.live = context.coordinator
+        view.addInteraction(context.coordinator.interaction)
+        return view
+    }
+
+    func updateUIView(_ view: LiveTextView, context: Context) {
+        context.coordinator.update(image, enabled: true, showButton: false)
+    }
+
+    static func dismantleUIView(_ view: LiveTextView, coordinator: LiveText) {
+        coordinator.update(nil, enabled: false, showButton: false)
+    }
+
+    final class LiveTextView: UIView {
+        weak var live: LiveText?
+
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            guard let live, live.hasAnalysis else { return nil }
+            let interaction = live.interaction
+            guard interaction.hasActiveTextSelection
+                    || interaction.hasInteractiveItem(at: point)
+                    || interaction.analysisHasText(at: point) else { return nil }
+            return super.hitTest(point, with: event)
         }
     }
 }

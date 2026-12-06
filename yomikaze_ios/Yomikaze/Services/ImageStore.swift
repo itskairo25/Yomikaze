@@ -49,7 +49,13 @@ actor ImageStore {
     }
 
     // keep stores the file in the permanent downloads folder
-    func data(for url: URL, keep: Bool = false) async throws -> Data {
+    func data(for link: URL, keep: Bool = false) async throws -> Data {
+        // the reader's crop and half marks don't change which file it is
+        let url = PageVariant.base(link)
+        // imported series live on the device already
+        if url.isFileURL {
+            return try Data(contentsOf: url)
+        }
         let name = ImageStore.fileName(for: url)
         let downloadedFile = downloadsDirectory.appendingPathComponent(name)
         let cachedFile = cacheDirectory.appendingPathComponent(name)
@@ -78,7 +84,10 @@ actor ImageStore {
                 var lastError: Error = URLError(.unknown)
                 for attempt in 0..<2 {
                     do {
-                        let (data, response) = try await session.data(from: url)
+                        // pages and covers of your own servers need the sign in
+                        // images of sources from source lists are fetched the way their source says
+                        let request = await SourceManager.imageRequest(url) ?? OPDS.request(url)
+                        let (data, response) = try await session.data(for: request)
                         guard let http = response as? HTTPURLResponse,
                               (200..<300).contains(http.statusCode),
                               !data.isEmpty
@@ -202,16 +211,34 @@ enum ImageLoader {
             if Task.isCancelled {
                 return nil
             }
-            let decoded = await Task.detached(priority: .userInitiated) {
-                ImageDecoder.decode(data, maxWidth: maxWidth)
+            // half a page keeps the sharpness of a whole one
+            let width = PageVariant.half(url) == nil ? maxWidth : maxWidth * 2
+            let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard let image = ImageDecoder.decode(data, maxWidth: width) else { return nil }
+                return PageVariant.isPlain(url) ? image : PageVariant.process(image, url: url)
             }.value
-            guard let image = decoded else { return nil }
+            guard let image = decoded else {
+                AppLog.warn("couldn't decode \(PageVariant.base(url).lastPathComponent)")
+                return nil
+            }
             let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
             memory.setObject(image, forKey: url as NSURL, cost: cost)
             return image
         } catch {
+            if !(error is CancellationError) {
+                AppLog.warn("image \(PageVariant.base(url).lastPathComponent) failed: \(error.localizedDescription)")
+            }
             return nil
         }
+    }
+
+    // the whole page as stored, for saving or copying it
+    static func original(for url: URL) async -> UIImage? {
+        guard let data = try? await ImageStore.shared.data(for: url) else { return nil }
+        return await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard let image = ImageDecoder.decode(data, maxWidth: 4000) else { return nil }
+            return PageVariant.isPlain(url) ? image : PageVariant.process(image, url: url)
+        }.value
     }
 
     static func clearMemory() {

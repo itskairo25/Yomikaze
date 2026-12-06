@@ -18,6 +18,33 @@ enum Changelog {
     }
 
     static let releases: [Release] = [
+        Release(version: "0.3.0", title: "Your manga, your way", changes: [
+            Change(icon: "person.2.fill", text: "With AniList connected: your picture at the top opens your profile, people to follow and a wall of what they read, manga only"),
+            Change(icon: "snowflake", text: "Christmas look: falling snow, festive colours, a red accent and a Christmas icon. It turns off by itself after the holidays."),
+            Change(icon: "paintpalette.fill", text: "Category icons: pick an icon and a color for each library category from Yomikaze's own icon pack."),
+            Change(icon: "square.grid.2x2.fill", text: "Search shows popular, hot, latest and new series and genres from your sources"),
+            Change(icon: "sparkles", text: "Sources get their own page with a featured series and top picks, and tabs and pages open with smoother animations"),
+            Change(icon: "puzzlepiece.extension", text: "No built-in source anymore: Browse lists the sources you installed, with Weeb Central recommended to start"),
+            Change(icon: "magnifyingglass", text: "Search looks through all your installed sources at once"),
+            Change(icon: "arrow.triangle.swap", text: "Pick which source a series is read from on its page, your library place and read chapters come along"),
+            Change(icon: "hand.point.up.left.fill", text: "The tour now points at the real buttons"),
+            Change(icon: "puzzlepiece.extension.fill", text: "Source lists: add Yomikaze's source list or the address of another one, install the sources you like and browse them like the rest"),
+            Change(icon: "map.fill", text: "A short tour shows the basics, take it again any time in Settings, About"),
+            Change(icon: "rectangle.topthird.inset.filled", text: "A tidier reader: a cleaner top bar and a simpler button to bring the controls back"),
+            Change(icon: "bell.badge.fill", text: "Updates: new chapters of your library in one place, checked every few hours"),
+            Change(icon: "tray.and.arrow.down.fill", text: "Read your own manga: import CBZ and ZIP files"),
+            Change(icon: "line.3.horizontal.decrease.circle.fill", text: "Library search, filters and saved filter groups, and a grid or list with as many columns as you like"),
+            Change(icon: "crop", text: "Crop plain borders and split wide pages into two halves in paged mode"),
+            Change(icon: "book.pages.fill", text: "Two pages side by side: shift the pairs by one page or show a page on its own"),
+            Change(icon: "play.fill", text: "Auto scroll in vertical mode, at the speed you choose"),
+            Change(icon: "square.and.arrow.down.fill", text: "Save a page to Photos or copy it"),
+            Change(icon: "slider.horizontal.3", text: "More reader options: pages to load ahead, double tap zoom and hiding the controls while scrolling"),
+            Change(icon: "doc.text.fill", text: "Logs you can export for bug reports"),
+            Change(icon: "server.rack", text: "Your own sources: read from Komga, Kavita, Calibre-Web and other OPDS servers"),
+            Change(icon: "text.viewfinder", text: "Live Text: select, copy, look up or translate the text on a page"),
+            Change(icon: "chevron.down", text: "Swipe a page down to close the reader"),
+            Change(icon: "clock.arrow.circlepath", text: "Double tap the History tab to continue the last series"),
+        ]),
         Release(version: "0.2.7", title: "AniList and new languages", changes: [
             Change(icon: "arrow.triangle.2.circlepath", text: "AniList sync: connect your account, your manga list comes into the library, and reading progress, the library and favourites stay in sync"),
             Change(icon: "character.bubble.fill", text: "Yomikaze now speaks Hungarian, Spanish, Japanese and Chinese, and there's a pirate language too"),

@@ -1,6 +1,7 @@
 import PhotosUI
 import SwiftData
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
@@ -21,6 +22,7 @@ struct SettingsView: View {
 
     @State private var cacheSize: Int64 = 0
     @State private var downloadsSize: Int64 = 0
+    @State private var sizesAt: Date?
     @State private var confirmDeleteDownloads = false
     @State private var showExporter = false
     @State private var showImporter = false
@@ -31,12 +33,17 @@ struct SettingsView: View {
     @State private var wallpaperItem: PhotosPickerItem?
     @State private var showWallpaperEditor = false
     @State private var isLoadingWallpaper = false
+    @State private var logSize: Int64 = 0
+    @State private var sharedLog: SharedFile?
+    @State private var confirmClearLog = false
     @AppStorage(SettingsKey.wallpaperZoom) private var wallpaperZoom = 1.0
     @AppStorage(SettingsKey.wallpaperX) private var wallpaperX = 0.0
     @AppStorage(SettingsKey.wallpaperY) private var wallpaperY = 0.0
     @AppStorage(SettingsKey.wallpaperSource) private var wallpaperSource = ""
 
     @AppStorage(SettingsKey.customAccent) private var customAccentHex = AppTheme.defaultCustomAccent
+    @AppStorage(Holiday.themeKey) private var holidayTheme = false
+    @State private var holidayIcon = false
     @AppStorage(SettingsKey.wallpaperDim) private var wallpaperDim = 0.6
 
     private let wallpaper = WallpaperStore.shared
@@ -78,20 +85,20 @@ struct SettingsView: View {
             }
 
             Section {
-                NavigationLink {
+                ZoomLink {
                     appearancePage
                 } label: {
                     row(tr("Appearance"), "paintpalette.fill", .purple)
                 }
-                NavigationLink {
+                ZoomLink {
                     backgroundsPage
                 } label: {
                     row(tr("Backgrounds"), "photo.on.rectangle.angled", .pink)
                 }
-                NavigationLink {
+                ZoomLink {
                     page(tr("Reader")) {
+                        ReaderOptions()
                         Section {
-                            ReaderOptions()
                         } footer: {
                             Text(tr("The same options are behind the gear button inside the reader."))
                         }
@@ -99,7 +106,7 @@ struct SettingsView: View {
                 } label: {
                     row(tr("Reader"), "book.fill", .orange)
                 }
-                NavigationLink {
+                ZoomLink {
                     page("AniList") {
                         AniListSection()
                     }
@@ -109,17 +116,23 @@ struct SettingsView: View {
             }
 
             Section {
-                NavigationLink {
+                ZoomLink {
                     libraryPage
                 } label: {
                     row(tr("Library and storage"), "books.vertical.fill", .green, value: tr("{n} series", ["n": library.count]))
                 }
-                NavigationLink {
+                ZoomLink {
+                    SourceListsView()
+                } label: {
+                    let count = OPDS.servers.count + SourceManager.installed.count
+                    row(tr("Sources"), "puzzlepiece.extension.fill", .cyan, value: count == 0 ? tr("None") : "\(count)")
+                }
+                ZoomLink {
                     backupPage
                 } label: {
                     row(tr("Backup"), "arrow.left.arrow.right", .teal)
                 }
-                NavigationLink {
+                ZoomLink {
                     privacyPage
                 } label: {
                     row(tr("Privacy"), "lock.fill", .indigo)
@@ -127,7 +140,7 @@ struct SettingsView: View {
             }
 
             Section {
-                NavigationLink {
+                ZoomLink {
                     aboutPage
                 } label: {
                     row(tr("About"), "info.circle.fill", .gray)
@@ -143,7 +156,11 @@ struct SettingsView: View {
             MangaDetailView(manga: manga)
         }
         .task {
+            if let sizesAt, Date().timeIntervalSince(sizesAt) < 60 {
+                return
+            }
             await refreshSizes()
+            sizesAt = Date()
         }
         .onChange(of: downloads.count) { _, _ in
             Task { await refreshSizes() }
@@ -193,6 +210,34 @@ struct SettingsView: View {
                     ForEach(L10n.languages) { item in
                         Text(item.code == "system" ? tr(item.name) : item.name).tag(item.code)
                     }
+                }
+            }
+
+            if Holiday.inSeason || holidayTheme || holidayIcon {
+                Section {
+                    Toggle(isOn: Binding(get: { holidayTheme }, set: { on in
+                        withAnimation(.snappy) {
+                            Holiday.setTheme(on)
+                        }
+                    })) {
+                        Label(tr("Christmas look"), systemImage: "snowflake")
+                    }
+                    Toggle(isOn: Binding(get: { holidayIcon }, set: { on in
+                        holidayIcon = on
+                        Task {
+                            await Holiday.setIcon(on)
+                            holidayIcon = Holiday.usesIcon
+                        }
+                    })) {
+                        Label(tr("Christmas app icon"), systemImage: "app.gift.fill")
+                    }
+                } header: {
+                    Text(tr("Christmas"))
+                } footer: {
+                    Text(tr("Falling snow, festive colours and a red accent. It turns off by itself after the holidays and your accent colour comes back."))
+                }
+                .onAppear {
+                    holidayIcon = Holiday.usesIcon
                 }
             }
 
@@ -476,21 +521,57 @@ struct SettingsView: View {
     private var aboutPage: some View {
         page(tr("About")) {
             Section {
-                NavigationLink {
+                ZoomLink {
                     ChangelogView()
                 } label: {
                     Label(tr("What's New"), systemImage: "sparkles")
                 }
-                NavigationLink {
+                ZoomLink {
                     CreditsView()
                 } label: {
                     Label(tr("Credits"), systemImage: "person.2.fill")
                 }
+                Button {
+                    router.tourRequested = true
+                } label: {
+                    Label(tr("Take the tour again"), systemImage: "graduationcap.fill")
+                }
             }
             Section {
                 LabeledContent(tr("Version"), value: appVersion)
-                LabeledContent(tr("Source"), value: "WeebCentral")
-                Link(tr("Open weebcentral.com"), destination: URL(string: WeebCentral.base)!)
+            }
+            Section {
+                LabeledContent(tr("Log size"), value: logSize.formattedByteCount)
+                Button {
+                    if let url = AppLog.exportFile() {
+                        sharedLog = SharedFile(url: url)
+                    }
+                } label: {
+                    Label(tr("Export logs..."), systemImage: "square.and.arrow.up")
+                }
+                Button(role: .destructive) {
+                    confirmClearLog = true
+                } label: {
+                    Label(tr("Clear logs"), systemImage: "trash")
+                }
+                .disabled(logSize == 0)
+            } header: {
+                Text(tr("Logs"))
+            } footer: {
+                Text(tr("Errors and notable events, never what you read or your logins. Attach the exported file to a bug report."))
+            }
+        }
+        .onAppear {
+            logSize = AppLog.size
+        }
+        .sheet(item: $sharedLog) { file in
+            ShareSheet(items: [file.url])
+                .presentationDetents([.medium, .large])
+        }
+        .confirmationDialog(tr("Clear logs"), isPresented: $confirmClearLog, titleVisibility: .visible) {
+            Button(tr("Clear logs"), role: .destructive) {
+                AppLog.clear()
+                logSize = AppLog.size
             }
         }
     }
@@ -537,4 +618,20 @@ struct SettingsView: View {
         cacheSize = await ImageStore.shared.cacheSize()
         downloadsSize = await ImageStore.shared.downloadsSize()
     }
+}
+
+struct SharedFile: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+
+// the system share sheet, for a file made on the spot
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

@@ -8,7 +8,7 @@ use crate::app::{Route, Shared, VERSION_LABEL, paint_wallpaper, spawn};
 use crate::images::{Kind, State, disk, format_bytes};
 use crate::store::{self, Appearance};
 use crate::theme::{self, ACCENTS, CUSTOM_ACCENT, Palette};
-use crate::{backup, hello, net, source, wallpapers};
+use crate::{backup, hello, net, wallpapers};
 use crate::i18n::{t, tf};
 
 #[derive(Default)]
@@ -29,6 +29,8 @@ pub struct SettingsState {
     anime_series: usize,
     // where the picture being saved as the background came from
     wallpaper_source: Option<String>,
+    sources: super::opds::SourcesState,
+    ext: super::sources::SourcesState,
 }
 
 impl SettingsState {
@@ -43,7 +45,7 @@ impl SettingsState {
     }
 }
 
-fn section(ui: &mut Ui, palette: &Palette, title: &str, footer: Option<&str>, add: impl FnOnce(&mut Ui)) {
+pub(super) fn section(ui: &mut Ui, palette: &Palette, title: &str, footer: Option<&str>, add: impl FnOnce(&mut Ui)) {
     ui.label(RichText::new(title.to_uppercase()).font(theme::bold_font(12.0)).color(palette.secondary));
     ui.add_space(4.0);
     theme::card_frame(palette).show(ui, |ui| {
@@ -69,6 +71,11 @@ fn row(ui: &mut Ui, label: &str, value: &str) {
 
 pub fn show(ui: &mut Ui, state: &mut SettingsState, shared: &mut Shared) {
     let palette = Palette::of(ui.ctx());
+    if let Some(name) = shared.router.settings_category.take() {
+        if let Some(category) = Category::ALL.into_iter().find(|c| format!("{c:?}").eq_ignore_ascii_case(name)) {
+            state.category = category;
+        }
+    }
     if state.sizes.is_none() && state.known_sizes.is_none() {
         state.refresh_sizes(ui);
     }
@@ -141,6 +148,7 @@ pub enum Category {
     Backgrounds,
     Reader,
     AniList,
+    Sources,
     Library,
     Backup,
     Privacy,
@@ -148,11 +156,12 @@ pub enum Category {
 }
 
 impl Category {
-    const ALL: [Category; 8] = [
+    const ALL: [Category; 9] = [
         Category::Appearance,
         Category::Backgrounds,
         Category::Reader,
         Category::AniList,
+        Category::Sources,
         Category::Library,
         Category::Backup,
         Category::Privacy,
@@ -165,6 +174,7 @@ impl Category {
             Category::Backgrounds => t("Backgrounds"),
             Category::Reader => t("Reader"),
             Category::AniList => "AniList",
+            Category::Sources => t("Sources"),
             Category::Library => t("Library and storage"),
             Category::Backup => t("Backup"),
             Category::Privacy => t("Privacy"),
@@ -178,6 +188,7 @@ impl Category {
             Category::Backgrounds => icon::IMAGE,
             Category::Reader => icon::BOOK_OPEN,
             Category::AniList => icon::ARROWS_CLOCKWISE,
+            Category::Sources => icon::HARD_DRIVES,
             Category::Library => icon::BOOKS,
             Category::Backup => icon::ARROWS_LEFT_RIGHT,
             Category::Privacy => icon::LOCK_KEY,
@@ -191,6 +202,7 @@ impl Category {
             Category::Backgrounds => Color32::from_rgb(255, 45, 85),
             Category::Reader => Color32::from_rgb(255, 149, 0),
             Category::AniList => Color32::from_rgb(2, 169, 255),
+            Category::Sources => Color32::from_rgb(50, 173, 230),
             Category::Library => Color32::from_rgb(52, 199, 89),
             Category::Backup => Color32::from_rgb(48, 176, 199),
             Category::Privacy => Color32::from_rgb(88, 86, 214),
@@ -240,6 +252,16 @@ fn category_content(ui: &mut Ui, state: &mut SettingsState, shared: &mut Shared,
             });
         }
         Category::AniList => anilist_section(ui, shared, palette),
+        Category::Sources => {
+            super::sources::settings(ui, &mut state.ext, shared, palette);
+            section(
+                ui,
+                palette,
+                t("Your own servers"),
+                Some(t("Read from your own server over OPDS: Komga, Kavita, Calibre-Web, Suwayomi and others. Its catalog shows up in Browse. Passwords are encrypted for your Windows account.")),
+                |ui| super::opds::sources(ui, &mut state.sources, palette),
+            );
+        }
         Category::Library => {
         section(ui, palette, t("Content"), None, |ui| {
             if widgets::toggle_row(ui, &mut shared.store.settings.show_adult, t("Show adult content")) {
@@ -337,14 +359,47 @@ fn category_content(ui: &mut Ui, state: &mut SettingsState, shared: &mut Shared,
             if nav_row(ui, icon::USERS_THREE, t("Credits")) {
                 shared.router.push(Route::Credits);
             }
+            if nav_row(ui, icon::GRADUATION_CAP, t("Take the tour again")) {
+                shared.show_tour = true;
+            }
             ui.add_space(4.0);
             row(ui, t("Version"), VERSION_LABEL);
-            row(ui, t("Source"), "WeebCentral");
-            if widgets::link_button(ui, t("Open weebcentral.com")).clicked() {
-                let _ = open::that(source::BASE);
-            }
         });
+
+        section(
+            ui,
+            palette,
+            t("Logs"),
+            Some(t("A record of errors and what the app was doing, for bug reports. It holds no logins and no pages, and it never leaves this PC unless you send it.")),
+            |ui| {
+                row(ui, t("Log size"), &format_bytes(crate::log::size()));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::glass_button(ui, t("Export logs..."), Some(icon::EXPORT), None).clicked() {
+                        export_logs(shared);
+                    }
+                    if widgets::glass_button(ui, t("Clear logs"), Some(icon::BROOM), None).clicked() {
+                        crate::log::clear();
+                        shared.router.toast(t("Logs cleared"));
+                    }
+                });
+                ui.add_space(4.0);
+                if widgets::link_button(ui, t("Open logs folder")).clicked() {
+                    let _ = open::that(crate::log::folder());
+                }
+            },
+        );
         }
+    }
+}
+
+fn export_logs(shared: &mut Shared) {
+    let name = format!("Yomikaze log {}.txt", chrono::Local::now().format("%Y-%m-%d %H-%M"));
+    let picked = rfd::FileDialog::new().set_title(t("Export logs...")).set_file_name(name).add_filter(t("Text"), &["txt"]).save_file();
+    let Some(path) = picked else { return };
+    match std::fs::write(&path, crate::log::export_text()) {
+        Ok(()) => shared.router.toast(t("Logs exported")),
+        Err(_) => shared.router.toast_warning(t("Couldn't save the file.")),
     }
 }
 
@@ -369,7 +424,13 @@ fn anilist_section(ui: &mut Ui, shared: &mut Shared, palette: &Palette) {
         }
         let status = shared.anilist.status();
         let user = shared.store.settings.anilist_user.clone();
-        if let (Some(user), true) = (user, shared.anilist_token.is_some()) {
+        if let (Some(user), Some(token)) = (user, shared.anilist_token.clone()) {
+            if let Some(profile) = crate::ui::social::my_profile(ui.ctx(), &token) {
+                if crate::ui::social::profile_card(ui, shared, &profile, palette).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    shared.router.push(crate::app::Route::User(profile.id));
+                }
+                ui.add_space(10.0);
+            }
             row(ui, t("Account"), &user.name);
             let last = shared.store.settings.anilist_last_sync;
             let state = if status.busy && status.message.contains('/') {
@@ -391,6 +452,7 @@ fn anilist_section(ui: &mut Ui, shared: &mut Shared, palette: &Palette) {
                 }
                 if widgets::glass_button(ui, t("Disconnect"), Some(icon::SIGN_OUT), None).clicked() {
                     anilist::delete_token();
+                    crate::ui::social::forget_me();
                     shared.anilist.clear();
                     shared.anilist_token = None;
                     shared.store.settings.anilist_user = None;
@@ -445,6 +507,25 @@ fn appearance(ui: &mut Ui, shared: &mut Shared, palette: &Palette) {
             }
         });
         ui.add_space(12.0);
+
+        let settings = &shared.store.settings;
+        if crate::holiday::in_season() || settings.holiday_theme || settings.holiday_icon {
+            ui.label(RichText::new(format!("{}  {}", icon::SNOWFLAKE, t("Christmas"))).font(theme::bold_font(14.5)));
+            let mut look = shared.store.settings.holiday_theme;
+            if widgets::toggle_row(ui, &mut look, t("Christmas look")) {
+                crate::holiday::set_theme(&mut shared.store.settings, look);
+                changed = true;
+            }
+            if widgets::toggle_row(ui, &mut shared.store.settings.holiday_icon, t("Christmas window icon")) {
+                changed = true;
+            }
+            ui.label(
+                RichText::new(t("Falling snow, festive colours and a red accent. It turns off by itself after the holidays and your accent colour comes back."))
+                    .size(12.5)
+                    .color(palette.secondary),
+            );
+            ui.add_space(12.0);
+        }
 
         ui.label(RichText::new(t("Accent colour")).font(theme::bold_font(14.5)));
         ui.horizontal(|ui| {
@@ -996,15 +1077,20 @@ const CREDITS: [(&str, &str, &[&str]); 2] = [
     ("Early Access Tester", icon::FLASK, &["illusive"]),
 ];
 
-// kro, the lead developer's picture, decoded once
-fn avatar(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let id = egui::Id::new("credits-avatar");
+// the pictures of the people in the credits, decoded once
+fn avatar(ctx: &egui::Context, person: &str) -> Option<egui::TextureHandle> {
+    let bytes: &[u8] = match person {
+        "Kairo" => include_bytes!("../../assets/kairo.png"),
+        "illusive" => include_bytes!("../../assets/illusive.png"),
+        _ => return None,
+    };
+    let id = egui::Id::new(("credits-avatar", person));
     if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return Some(texture);
     }
-    let image = image::load_from_memory(include_bytes!("../../assets/kairo.png")).ok()?.to_rgba8();
+    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
     let size = [image.width() as usize, image.height() as usize];
-    let texture = ctx.load_texture("credits-avatar", egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()), egui::TextureOptions::LINEAR);
+    let texture = ctx.load_texture(format!("credits-avatar-{person}"), egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()), egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
     Some(texture)
 }
@@ -1034,8 +1120,8 @@ pub fn credits(ui: &mut Ui, shared: &mut Shared) {
                     for person in people {
                         ui.horizontal(|ui| {
                             let (rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-                            // the lead developer has a picture, everyone else gets their initial
-                            match (*person == "Kairo").then(|| avatar(ui.ctx())).flatten() {
+                            // people with a picture show it, everyone else gets their initial
+                            match avatar(ui.ctx(), person) {
                                 Some(texture) => {
                                     egui::Image::new((texture.id(), rect.size())).corner_radius(CornerRadius::same(22)).paint_at(ui, rect);
                                 }
@@ -1061,7 +1147,38 @@ pub struct Release {
     pub changes: &'static [(&'static str, &'static str)],
 }
 
-pub const RELEASES: [Release; 4] = [
+pub const RELEASES: [Release; 5] = [
+    Release {
+        version: "0.3.0",
+        title: "Your manga, your way",
+        changes: &[
+            (icon::USERS_THREE, "With AniList connected: your picture in the sidebar opens your profile, people to follow and a wall of what they read, manga only"),
+            (icon::SNOWFLAKE, "Christmas look: falling snow, festive colours, a red accent and a Christmas icon. It turns off by itself after the holidays."),
+            (icon::PALETTE, "Category icons: pick an icon and a color for each library category from Yomikaze's own icon pack."),
+            (icon::SQUARES_FOUR, "Search shows popular, hot, latest and new series and genres from your sources"),
+            (icon::SPARKLE, "Sources get their own page with a featured series and top picks, and pages glide in from the side they come from"),
+            (icon::PUZZLE_PIECE, "No built-in source anymore: Browse lists the sources you installed, with Weeb Central recommended to start"),
+            (icon::MAGNIFYING_GLASS, "Search looks through all your installed sources at once"),
+            (icon::ARROWS_LEFT_RIGHT, "Pick which source a series is read from on its page, your library place and read chapters come along"),
+            (icon::HAND_POINTING, "The tour now points at the real buttons"),
+            (icon::PUZZLE_PIECE, "Source lists: add Yomikaze's source list or the address of another one, install the sources you like and browse them like the rest"),
+            (icon::MAP_TRIFOLD, "A short tour shows the basics, take it again any time in Settings, About"),
+            (icon::SIDEBAR_SIMPLE, "A tidier reader: a cleaner top bar and a simpler button to bring the controls back"),
+            (icon::BELL_RINGING, "Updates: new chapters of your library in one place, checked every few hours"),
+            (icon::FOLDER_OPEN, "Read your own manga: import CBZ and ZIP files"),
+            (icon::FUNNEL_SIMPLE, "Library search, filters and saved filter groups, and a grid or list with as many columns as you like"),
+            (icon::ARROWS_OUT, "Crop plain borders and split wide pages into two halves in paged mode"),
+            (icon::BOOK_OPEN, "Two pages side by side: shift the pairs by one page or show a page on its own"),
+            (icon::PLAY, "Auto scroll in vertical mode, at the speed you choose"),
+            (icon::COPY, "Right-click a page to save or copy it"),
+            (icon::SLIDERS_HORIZONTAL, "More reader options: pages to load ahead, double tap zoom and hiding the controls while scrolling"),
+            (icon::FILE, "Logs you can export for bug reports"),
+            (icon::HARD_DRIVES, "Your own sources: read from Komga, Kavita, Calibre-Web and other OPDS servers"),
+            (icon::TEXT_AA, "Live Text: select, copy, look up or translate the text on a page (iOS only for now, Windows coming soon)"),
+            (icon::ARROW_DOWN, "Swipe a page down to close the reader (iOS only for now, Windows coming soon)"),
+            (icon::CLOCK_COUNTER_CLOCKWISE, "Double-click History in the sidebar to continue the last series"),
+        ],
+    },
     Release {
         version: "0.2.7 hotfix",
         title: "Hotfix",

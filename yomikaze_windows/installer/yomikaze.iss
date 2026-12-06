@@ -4,9 +4,9 @@
 ; user data lives in %APPDATA%\Yomikaze and is never touched by the installer.
 
 #define AppName "Yomikaze"
-#define AppVersion "0.2.7"
+#define AppVersion "0.3.0"
 ; shown in the installer and in installed apps, the file name and file version use AppVersion
-#define AppVersionName "0.2.7 hotfix"
+#define AppVersionName "0.3.0"
 #define AppPublisher "Kairo"
 #define AppExe "Yomikaze.exe"
 
@@ -23,8 +23,8 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\..\yomikaze_windows_build
-OutputBaseFilename=Yomikaze-Setup-{#AppVersion}-hotfix
-SetupIconFile=..\assets\icon.ico
+OutputBaseFilename=Yomikaze-Setup-{#AppVersion}
+SetupIconFile=..\assets\icon_christmas.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
 Compression=lzma2/max

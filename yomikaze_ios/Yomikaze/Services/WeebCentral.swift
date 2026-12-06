@@ -59,7 +59,34 @@ struct WeebCentral: Sendable {
 
     // small is the 200x300 version
     static func coverURL(_ mangaID: String, small: Bool = false) -> URL {
-        URL(string: "https://temp.compsci88.com/cover/\(small ? "small" : "normal")/\(mangaID).webp")!
+        if LocalLibrary.isLocal(mangaID) {
+            return LocalLibrary.coverURL(mangaID)
+        }
+        if OPDS.isOPDS(mangaID) {
+            return OPDS.coverURL(mangaID)
+        }
+        if SourceManager.isSource(mangaID) {
+            return SourceManager.coverURL(mangaID)
+        }
+        return URL(string: "https://temp.compsci88.com/cover/\(small ? "small" : "normal")/\(mangaID).webp")!
+    }
+
+    // weebcentral series, not imported files or your own servers
+    static func isWeb(_ mangaID: String) -> Bool {
+        !LocalLibrary.isLocal(mangaID) && !OPDS.isOPDS(mangaID) && !SourceManager.isSource(mangaID)
+    }
+
+    // series that can get new chapters: weebcentral and the sources from source lists
+    static func hasUpdates(_ mangaID: String) -> Bool {
+        isWeb(mangaID) || SourceManager.isSource(mangaID)
+    }
+
+    // the series' page on its website, for sharing and opening in safari
+    static func webPage(_ mangaID: String) -> URL? {
+        if SourceManager.isSource(mangaID) {
+            return SourceManager.seriesURL(mangaID)
+        }
+        return isWeb(mangaID) ? seriesURL(mangaID) : nil
     }
 
     static func seriesURL(_ mangaID: String) -> URL {
@@ -109,6 +136,15 @@ struct WeebCentral: Sendable {
     }
 
     func detail(mangaID: String) async throws -> MangaDetail {
+        if LocalLibrary.isLocal(mangaID) {
+            return try LocalLibrary.detail(mangaID)
+        }
+        if OPDS.isOPDS(mangaID) {
+            return try OPDS.detail(mangaID)
+        }
+        if SourceManager.isSource(mangaID) {
+            return try await SourceManager.detail(mangaID)
+        }
         let html = try await fetchHTML(WeebCentral.seriesURL(mangaID))
         guard let detail = WeebCentralParser.detail(html, mangaID: mangaID) else {
             throw SourceError.invalidResponse
@@ -117,11 +153,29 @@ struct WeebCentral: Sendable {
     }
 
     func chapters(mangaID: String) async throws -> [Chapter] {
+        if LocalLibrary.isLocal(mangaID) {
+            return try LocalLibrary.chapters(mangaID)
+        }
+        if OPDS.isOPDS(mangaID) {
+            return try await OPDS.chapters(mangaID)
+        }
+        if SourceManager.isSource(mangaID) {
+            return try await SourceManager.chapters(mangaID)
+        }
         let html = try await fetchHTML(URL(string: "\(WeebCentral.base)/series/\(mangaID)/full-chapter-list")!)
         return WeebCentralParser.chapters(html)
     }
 
     func pages(chapterID: String) async throws -> [URL] {
+        if LocalLibrary.isLocal(chapterID) {
+            return try LocalLibrary.pages(chapterID)
+        }
+        if OPDS.isOPDS(chapterID) {
+            return try await OPDS.pages(chapterID)
+        }
+        if SourceManager.isSource(chapterID) {
+            return try await SourceManager.pages(chapterID)
+        }
         let url = URL(string: "\(WeebCentral.base)/chapters/\(chapterID)/images?is_prev=False&current_page=1&reading_style=long_strip")!
         let html = try await fetchHTML(url)
         let pages = WeebCentralParser.pages(html)
@@ -133,14 +187,21 @@ struct WeebCentral: Sendable {
         if OfflineMode.isForced {
             throw URLError(.notConnectedToInternet)
         }
-        let (data, response) = try await session.data(from: url)
-        guard let http = response as? HTTPURLResponse else {
-            throw SourceError.invalidResponse
+        do {
+            let (data, response) = try await session.data(from: url)
+            guard let http = response as? HTTPURLResponse else {
+                throw SourceError.invalidResponse
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw SourceError.badStatus(http.statusCode)
+            }
+            return String(decoding: data, as: UTF8.self)
+        } catch {
+            if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                AppLog.warn("\(url.path) failed: \(error.localizedDescription)")
+            }
+            throw error
         }
-        guard (200..<300).contains(http.statusCode) else {
-            throw SourceError.badStatus(http.statusCode)
-        }
-        return String(decoding: data, as: UTF8.self)
     }
 }
 

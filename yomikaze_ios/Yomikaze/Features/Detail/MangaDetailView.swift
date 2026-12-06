@@ -27,6 +27,11 @@ struct MangaDetailView: View {
     @State private var artwork: MangaArtwork?
     @State private var bannerImage: UIImage?
     @State private var shareCard: ShareCardImage?
+    // switching the series to another installed source
+    @State private var switchingTo: InstalledSource?
+    @State private var switchedTo: MangaSummary?
+    @State private var pickIn: SourceRoute?
+    @State private var switchError: String?
     @AppStorage(SettingsKey.accent) private var accentRaw = AccentChoice.yoru.rawValue
     @AppStorage(SettingsKey.customAccent) private var customAccentHex = AppTheme.defaultCustomAccent
 
@@ -48,6 +53,11 @@ struct MangaDetailView: View {
 
     private var progressByChapter: [String: ChapterProgress] {
         Dictionary(progressList.map { ($0.chapterID, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    // imported from files: everything is on the device already, and there is no web page
+    private var isLocal: Bool {
+        LocalLibrary.isLocal(manga.id)
     }
 
     private var downloadsByChapter: [String: DownloadedChapter] {
@@ -121,7 +131,8 @@ struct MangaDetailView: View {
                             progressText: progressText(item),
                             fraction: progressFraction(item),
                             isDownloaded: download != nil,
-                            unavailable: !online && download == nil,
+                            unavailable: !online && download == nil && !isLocal,
+                            canDownload: !isLocal,
                             open: { open(chapter) },
                             startDownload: { startDownload([chapter]) }
                         )
@@ -131,7 +142,9 @@ struct MangaDetailView: View {
                             } label: {
                                 Label(isRead ? tr("Mark as unread") : tr("Mark as read"), systemImage: isRead ? "circle" : "checkmark.circle")
                             }
-                            if let download {
+                            if isLocal {
+                                EmptyView()
+                            } else if let download {
                                 Button(role: .destructive) {
                                     downloader.delete(download, context: context)
                                 } label: {
@@ -159,25 +172,38 @@ struct MangaDetailView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $switchedTo) { found in
+            MangaDetailView(manga: found)
+        }
+        .navigationDestination(item: $pickIn) { route in
+            SourceCatalogView(route: route)
+        }
         .toolbar {
+            if let current = currentSource {
+                ToolbarItem(placement: .topBarTrailing) {
+                    sourcePicker(current)
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Section(tr("Downloads")) {
-                        Button {
-                            requestDownload(unreadOnly: false)
-                        } label: {
-                            Label(tr("Download all chapters"), systemImage: "arrow.down.circle")
-                        }
-                        Button {
-                            requestDownload(unreadOnly: true)
-                        } label: {
-                            Label(tr("Download unread chapters"), systemImage: "arrow.down.circle.dotted")
-                        }
-                        if !downloadList.isEmpty {
-                            Button(role: .destructive) {
-                                confirmDeleteDownloads = true
+                    if !isLocal {
+                        Section(tr("Downloads")) {
+                            Button {
+                                requestDownload(unreadOnly: false)
                             } label: {
-                                Label(tr("Delete downloads"), systemImage: "trash")
+                                Label(tr("Download all chapters"), systemImage: "arrow.down.circle")
+                            }
+                            Button {
+                                requestDownload(unreadOnly: true)
+                            } label: {
+                                Label(tr("Download unread chapters"), systemImage: "arrow.down.circle.dotted")
+                            }
+                            if !downloadList.isEmpty {
+                                Button(role: .destructive) {
+                                    confirmDeleteDownloads = true
+                                } label: {
+                                    Label(tr("Delete downloads"), systemImage: "trash")
+                                }
                             }
                         }
                     }
@@ -199,11 +225,13 @@ struct MangaDetailView: View {
                         } label: {
                             Label(tr("Share as card"), systemImage: "photo.on.rectangle")
                         }
-                        ShareLink(item: WeebCentral.seriesURL(manga.id)) {
-                            Label(tr("Share link"), systemImage: "square.and.arrow.up")
-                        }
-                        Link(destination: WeebCentral.seriesURL(manga.id)) {
-                            Label(tr("Open in Safari"), systemImage: "safari")
+                        if let page = WeebCentral.webPage(manga.id) {
+                            ShareLink(item: page) {
+                                Label(tr("Share link"), systemImage: "square.and.arrow.up")
+                            }
+                            Link(destination: page) {
+                                Label(tr("Open in Safari"), systemImage: "safari")
+                            }
                         }
                     }
                 } label: {
@@ -231,6 +259,11 @@ struct MangaDetailView: View {
             Button(tr("Delete downloads"), role: .destructive) {
                 downloader.deleteAll(mangaID: manga.id, context: context)
             }
+        }
+        .alert(tr("Couldn't switch the source"), isPresented: Binding(get: { switchError != nil }, set: { if !$0 { switchError = nil } })) {
+            Button(tr("OK"), role: .cancel) {}
+        } message: {
+            Text(switchError ?? "")
         }
         .sheet(item: $shareCard) { card in
             ShareCardSheet(card: card)
@@ -444,17 +477,19 @@ struct MangaDetailView: View {
                     .buttonBorderShape(.circle)
                     .sensoryFeedback(.selection, trigger: inLibrary)
 
-                    Button {
-                        requestDownload(unreadOnly: true)
-                    } label: {
-                        Image(systemName: "arrow.down.to.line")
-                            .font(.headline)
-                            .frame(width: 28, height: 28)
-                            .padding(.vertical, 6)
+                    if !isLocal {
+                        Button {
+                            requestDownload(unreadOnly: true)
+                        } label: {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.headline)
+                                .frame(width: 28, height: 28)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .disabled(chapters.isEmpty)
                     }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.circle)
-                    .disabled(chapters.isEmpty)
 
                     if AniListSync.shared.isConnected, let anilistID = saved?.anilistID ?? detail?.anilistID {
                         let favourite = AniListSync.shared.favourites.contains(anilistID)
@@ -632,6 +667,109 @@ struct MangaDetailView: View {
         confirmDownload = true
     }
 
+    // where this series is read from, when it comes from a website
+    private var currentSource: (id: String?, name: String)? {
+        if SourceManager.isSource(manga.id) {
+            guard let source = SourceManager.installedSource(of: manga.id) else { return nil }
+            return (source.id, source.name)
+        }
+        return WeebCentral.isWeb(manga.id) ? (nil, "Weeb Central") : nil
+    }
+
+    // with more than one source installed, the series can be read from another one
+    private func sourcePicker(_ current: (id: String?, name: String)) -> some View {
+        let others = SourceManager.installed.filter { $0.id != current.id }
+        return Menu {
+            Section(tr("Read from")) {
+                Label(current.name, systemImage: "checkmark")
+                ForEach(others) { source in
+                    Button {
+                        Task { await switchSource(to: source) }
+                    } label: {
+                        Label(source.name, systemImage: "puzzlepiece.extension")
+                    }
+                }
+            }
+            if others.isEmpty {
+                Text(tr("Install more sources to choose between them"))
+            }
+        } label: {
+            if switchingTo != nil {
+                ProgressView()
+            } else {
+                Image(systemName: "puzzlepiece.extension")
+            }
+        }
+        .disabled(switchingTo != nil)
+        .accessibilityLabel(tr("Choose the source to read from"))
+    }
+
+    private static func simplified(_ title: String) -> String {
+        String(title.lowercased().filter { $0.isLetter || $0.isNumber })
+    }
+
+    // finds the series by its title in the other source and opens it there
+    private func switchSource(to source: InstalledSource) async {
+        switchingTo = source
+        defer { switchingTo = nil }
+        let wanted = Self.simplified(title)
+        let page: ResultPage
+        do {
+            page = try await SourceManager.search(source: source.id, query: title, page: 1)
+        } catch {
+            switchError = error.localizedDescription
+            return
+        }
+        let found = page.items.first { Self.simplified($0.title) == wanted }
+            ?? page.items.first { item in
+                let name = Self.simplified(item.title)
+                return !name.isEmpty && !wanted.isEmpty && (name.contains(wanted) || wanted.contains(name))
+            }
+        guard let found else {
+            // not found by title, let the reader pick it in that source
+            pickIn = SourceRoute(sourceID: source.id, query: title)
+            return
+        }
+        let fresh = (try? await SourceManager.chapters(found.id)) ?? []
+        move(to: found, chapters: fresh)
+        switchedTo = found
+    }
+
+    // keeps the library place and the read chapters when moving to the other source
+    private func move(to found: MangaSummary, chapters fresh: [Chapter]) {
+        let read = Set(progressList.filter(\.completed).compactMap { AniListSync.chapterNumber($0.chapterName) })
+        for chapter in fresh {
+            guard let number = AniListSync.chapterNumber(chapter.name), read.contains(number) else { continue }
+            context.insert(ChapterProgress(
+                chapterID: chapter.id,
+                mangaID: found.id,
+                chapterName: chapter.name,
+                page: 0,
+                pageCount: 0,
+                completed: true
+            ))
+        }
+        if !fresh.isEmpty {
+            DiskCache.save(fresh, name: DiskCache.chaptersName(found.id))
+        }
+        if let saved, saved.inLibrary {
+            let item = context.upsertManga(id: found.id, title: found.title)
+            item.inLibrary = true
+            item.dateAdded = saved.dateAdded
+            item.category = saved.category
+            item.author = saved.author
+            item.status = saved.status
+            item.type = saved.type
+            item.anilistID = saved.anilistID
+            saved.inLibrary = false
+            if !saved.hasHistory {
+                context.delete(saved)
+            }
+        }
+        try? context.save()
+        AniListSync.changed(found.id)
+    }
+
     private func toggleLibrary() {
         let item = context.upsertManga(id: manga.id, title: title)
         item.inLibrary.toggle()
@@ -740,7 +878,7 @@ struct MangaDetailView: View {
         }
 
         // offline only downloaded chapters can be read, so show those first
-        if !network.isOnline {
+        if !network.isOnline && !isLocal {
             if !downloadList.isEmpty {
                 downloadedOnly = true
             }
@@ -775,12 +913,17 @@ struct MangaDetailView: View {
             }
         }
 
+        // reading done in another source before, like the old built-in weebcentral, is brought over
+        if !isLocal, !chapters.isEmpty, context.adoptEarlier(mangaID: id, title: title, chapters: chapters) {
+            AniListSync.changed(id)
+        }
+
         isLoading = false
         if !Task.isCancelled {
             hasLoaded = true
         }
 
-        if artwork == nil, !Task.isCancelled {
+        if artwork == nil, !isLocal, !Task.isCancelled {
             if let found = try? await AniList.shared.artwork(anilistID: detail?.anilistID, title: title) {
                 DiskCache.save(found, name: DiskCache.artworkName(id))
                 artwork = found
@@ -798,6 +941,8 @@ private struct ChapterRow: View {
     let isDownloaded: Bool
     // offline and not downloaded
     let unavailable: Bool
+    // imported chapters are on the device already
+    var canDownload: Bool = true
     let open: () -> Void
     let startDownload: () -> Void
 
@@ -850,7 +995,12 @@ private struct ChapterRow: View {
             .buttonStyle(.plain)
             .disabled(unavailable)
 
-            DownloadControl(chapterID: chapter.id, isDownloaded: isDownloaded, start: startDownload)
+            if canDownload {
+                DownloadControl(chapterID: chapter.id, isDownloaded: isDownloaded, start: startDownload)
+            } else {
+                Color.clear
+                    .frame(width: 12, height: 40)
+            }
         }
         .padding(.leading, 12)
         .padding(.trailing, 4)

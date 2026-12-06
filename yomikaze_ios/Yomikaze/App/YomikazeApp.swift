@@ -7,6 +7,12 @@ struct YomikazeApp: App {
     @AppStorage(SettingsKey.customAccent) private var customAccentHex = AppTheme.defaultCustomAccent
     @AppStorage(SettingsKey.appearance) private var appearanceRaw = AppearanceChoice.system.rawValue
 
+    init() {
+        Holiday.applySeason()
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        AppLog.info("started \(version)")
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()

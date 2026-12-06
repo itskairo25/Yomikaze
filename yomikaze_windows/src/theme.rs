@@ -20,6 +20,9 @@ pub const ACCENTS: [(&str, &str, Color32); 5] = [
 pub const CUSTOM_ACCENT: &str = "custom";
 
 pub fn accent(settings: &Settings) -> Color32 {
+    if settings.accent == crate::holiday::ACCENT_ID {
+        return crate::holiday::RED;
+    }
     if settings.accent == CUSTOM_ACCENT {
         let [r, g, b] = settings.custom_accent;
         return Color32::from_rgb(r, g, b);
